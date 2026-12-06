@@ -1,18 +1,19 @@
 {
-  "name": "agent-kb",
-  "version": "0.1.0",
+  "name": "clanker-drive",
+  "version": "0.2.0",
   "private": true,
-  "description": "Agent Knowledge Base (kb): Cloudflare Worker + single SQLite Durable Object, self-updating CLI and SKILL.md",
+  "description": "clanker-drive: live-synced Markdown drive for AI agents (Cloudflare SQLite Durable Object + single Go daemon & CLI)",
   "type": "module",
   "scripts": {
-    "build:bundle": "node scripts/build-bundle.mjs",
+    "build": "node scripts/build-release.mjs",
+    "build:host": "node scripts/build-release.mjs --host-only",
     "typecheck": "tsc --noEmit",
-    "check:bundle": "node scripts/build-bundle.mjs --check",
-    "dev": "npm run build:bundle && wrangler dev",
-    "deploy": "npm run build:bundle && wrangler deploy",
+    "dev": "npm run build:host && wrangler dev",
+    "deploy": "npm run build && wrangler deploy",
+    "test:go": "cd cli && go test -v ./...",
     "test:unit": "node --test tests/unit/*.test.mjs",
     "test:integration": "node --test --test-concurrency=1 tests/integration/*.test.mjs",
-    "test": "npm run build:bundle && PYTHONPYCACHEPREFIX=node_modules/.cache/pycache python3 -m py_compile cli/kb && node --test --test-concurrency=1 tests/unit/*.test.mjs tests/integration/*.test.mjs"
+    "test": "npm run build:host && npm run typecheck && npm run test:go && node --test --test-concurrency=1 tests/unit/*.test.mjs tests/integration/*.test.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261203.1",

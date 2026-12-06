@@ -1,16 +1,21 @@
-// Bearer-token auth backed by the KB_TOKENS Worker secret. Pure; unit-testable.
+// Bearer-token auth backed by the CLANKER_DRIVE_TOKENS Worker secret. Pure; unit-testable.
 
 export type Scope = "ro" | "rw";
+
 export interface Principal {
   label: string;
   scope: Scope;
+  tokenHash: string;
 }
-interface TokenEntry extends Principal {
+
+export interface TokenEntry {
   token: string;
+  label: string;
+  scope: Scope;
 }
 
 /**
- * Parse KB_TOKENS. Accepted shapes:
+ * Parse CLANKER_DRIVE_TOKENS. Accepted shapes:
  *   {"<token>": {"label": "laptop", "scope": "rw"}, ...}
  *   [{"token": "<token>", "label": "laptop", "scope": "rw"}, ...]
  * Invalid entries are dropped; an unparsable secret yields no tokens (fail closed).
@@ -35,8 +40,18 @@ export function parseTokens(raw: string | undefined): TokenEntry[] {
   return entries;
 }
 
-async function sha256(s: string): Promise<Uint8Array> {
+export async function sha256Bytes(s: string): Promise<Uint8Array> {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
+}
+
+export function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
+  return out;
+}
+
+export async function sha256Hex(s: string): Promise<string> {
+  return bytesToHex(await sha256Bytes(s));
 }
 
 /** Constant-time comparison of two equal-length byte arrays. */
@@ -54,11 +69,20 @@ export function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
 export async function authenticate(header: string | null, tokens: TokenEntry[]): Promise<Principal | null> {
   const m = /^Bearer\s+(\S+)\s*$/i.exec(header ?? "");
   if (!m || tokens.length === 0) return null;
-  const presented = await sha256(m[1]);
+  const presented = await sha256Bytes(m[1]);
+  const presentedHex = bytesToHex(presented);
   let found: Principal | null = null;
   for (const t of tokens) {
-    const ok = timingSafeEqual(presented, await sha256(t.token));
-    if (ok && !found) found = { label: t.label, scope: t.scope };
+    const ok = timingSafeEqual(presented, await sha256Bytes(t.token));
+    if (ok && !found) found = { label: t.label, scope: t.scope, tokenHash: presentedHex };
   }
   return found;
+}
+
+/** Build a set of valid token SHA-256 hashes (used to detect revoked hibernated WebSockets). */
+export async function validTokenHashes(raw: string | undefined): Promise<Set<string>> {
+  const tokens = parseTokens(raw);
+  const hashes = new Set<string>();
+  for (const t of tokens) hashes.add(await sha256Hex(t.token));
+  return hashes;
 }

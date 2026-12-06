@@ -1,163 +1,173 @@
-# Agent Knowledge Base (`kb`)
+# `clanker-drive`
 
-A lean, agent-only personal knowledge base: a **Cloudflare Worker** in front of a **single SQLite-backed
-Durable Object** (3 tables), plus a Worker-hosted, self-updating, zero-dependency **Python CLI** and a bundled
-**`SKILL.md`**. There is no web UI.
+A self-contained, live-synced Markdown drive for AI agents: a **single Cloudflare SQLite Durable Object** acting as the always-on sync hub, paired with a **single static Go binary (`clanker-drive`)** that keeps a plain local folder (`~/clanker-drive`) synced in real time across all your machines—plus a **stateless CLI** over the exact same backend for ephemeral/remote boxes.
 
-```
-agent ──kb CLI──HTTPS + Bearer──▶ Worker (auth, /install /cli /skill, cron) ──RPC──▶ KnowledgeBaseDO "main"
-                                                                                    (docs · docs_fts · doc_versions)
+Built for plain UTF-8 text and Markdown notes (up to 2 MiB per file): no guardrails, no required frontmatter, no rigid taxonomy, no Git, no MCP, no FUSE, no mandatory R2.
+
+```text
+Persistent machines (macOS, Linux, Windows):
+  agents / editors ──native file tools──▶ ~/clanker-drive/ (real files)
+                                              ▲
+                                              │ fsnotify + atomic rename (os.Root)
+                                              ▼
+                                      clanker-drive daemon (Go)
+                                              │
+                         Notify-only WS (Hibernation) + HTTP/2 sync
+                                              ▼
+Ephemeral / CLI boxes:                Cloudflare Worker
+  agent / user ──CLI──HTTPS──▶ (auth, /install, /bin/*, /skill) ──▶ Workers Static Assets (Go binaries)
+                                              │
+                                   stub.fetch (/v1/ws) / RPC (REST)
+                                              ▼
+                                      ClankerDriveDO ("main")
+                             (meta · files · file_versions · files_fts)
 ```
 
 ## Layout
 
 ```text
 ├── package.json / tsconfig.json / wrangler.toml / .dev.vars.example
-├── kb-version.json            # monotonic build version state (commit this)
-├── scripts/build-bundle.mjs   # generates worker/src/bundle.ts (embeds cli/kb + skill/SKILL.md + KB_VERSION)
+├── version.json                 # Monotonic release version (commit this)
+├── scripts/build-release.mjs    # Cross-compiles Go binaries into dist/bin/ + generates worker/src/bundle.ts
 ├── worker/src/
-│   ├── index.ts               # Worker: auth, routing, distribution endpoints, R2 backup cron
-│   ├── kb-do.ts               # KnowledgeBaseDO: migrations, transactionSync writes, FTS5, health
-│   ├── guardrails.ts          # path/size/dup/secret checks, FTS5 quoting, nearest match, SQL guard, frontmatter
-│   ├── auth.ts                # KB_TOKENS parsing + constant-time bearer auth
-│   ├── env.d.ts               # binding types
-│   └── bundle.ts              # GENERATED
-├── cli/kb                     # single-file Python 3 stdlib CLI
-├── skill/SKILL.md             # agent skill, served at /skill and auto-installed
-└── tests/                     # unit (node:test) + integration (real wrangler dev / workerd) + CLI smoke
+│   ├── index.ts                 # Worker: auth, routing, /install, /install.ps1, /bin/* (ASSETS), /skill, /v1/ws, cron
+│   ├── drive-do.ts              # ClankerDriveDO: SQLite schema, CRUD, FTS5, WS Hibernation notify, retention
+│   ├── paths.ts                 # NFC normalization, cross-OS path safety, FTS5 query quoting
+│   ├── auth.ts                  # Constant-time bearer auth + tokenHash revocation check
+│   ├── env.d.ts                 # Cloudflare bindings
+│   └── bundle.ts                # GENERATED
+├── cli/                         # Static Go binary (CGO_ENABLED=0): coder/websocket + fsnotify + x/text + x/sys
+│   ├── cmd/clanker-drive/
+│   └── internal/{client,config,daemon,sync,watch}/
+├── skill/SKILL.md               # Concise agent skill, served at /skill and installed automatically
+└── tests/                       # Worker unit tests + real wrangler dev 2-daemon live sync E2E tests
 ```
 
 ## Quick start (local)
 
-```sh
-npm install                     # wrangler, typescript, workers-types
-cp .dev.vars.example .dev.vars  # edit tokens
-npm run dev                     # build bundle + wrangler dev on http://localhost:8787
+Prerequisites: **Node.js 20+** and **Go 1.24+**.
 
-export KB_URL=http://localhost:8787 KB_TOKEN=dev-rw-token-change-me-0000
-curl -fsSL -H "Authorization: Bearer $KB_TOKEN" "$KB_URL/install" | sh
-kb brief
+```sh
+npm install
+cp .dev.vars.example .dev.vars   # edit tokens if desired
+npm run dev                      # builds host Go binary + boots wrangler dev on http://127.0.0.1:8787
+
+export CLANKER_DRIVE_URL=http://127.0.0.1:8787
+export CLANKER_DRIVE_TOKEN=dev-rw-token-change-me-0000
+curl -fsSL -H "Authorization: Bearer $CLANKER_DRIVE_TOKEN" "$CLANKER_DRIVE_URL/install" | sh
+clanker-drive sync
+clanker-drive daemon             # or `clanker-drive daemon install` for background service
 ```
 
 ## Tests
 
 ```sh
-npm run build:bundle   # regenerate worker/src/bundle.ts (bumps KB_VERSION only if cli/skill changed)
-npm run typecheck      # tsc --noEmit
-npm test               # bundle + py_compile + unit + integration + CLI smoke tests
+npm run build:host   # build host Go binary + regenerate worker/src/bundle.ts
+npm run build        # cross-compile all 6 targets (darwin/linux/windows × arm64/amd64)
+npm run typecheck    # tsc --noEmit
+npm test             # host build + typecheck + Go unit tests + Worker unit tests + 2-daemon wrangler dev E2E
 ```
 
-Integration tests boot the real Worker + SQLite Durable Object with `wrangler dev` (workerd) on a random port
-with an isolated `--persist-to` directory, so FTS5, `transactionSync` rollback, and RPC run exactly as on
-Cloudflare. CLI tests run `python3 cli/kb` and the `/install` script against that server.
+The integration test boots real `wrangler dev` (`workerd`) with Workers Static Assets and spawns **two live `clanker-drive daemon` processes** on separate folders, verifying live WS-notified sync, CLI→daemon sync, offline `.conflict-*` files, offline delete tombstones, concurrent `clanker-drive sync`, cross-OS path invariants, and steady-state echo-loop suppression.
 
 ## Deploy to Cloudflare
 
-Prerequisites: a Cloudflare account (Workers Free plan is enough — SQLite Durable Objects are included).
+Workers **Free plan** is enough (SQLite Durable Objects and Workers Static Assets up to 25 MiB/file are both included—no R2 or credit card required).
 
 ```sh
 npm install
 npx wrangler login                       # or export CLOUDFLARE_API_TOKEN=...
 
-# 1. Tokens (Worker secret; never committed). Generate strong random tokens:
+# 1. Configure bearer tokens (Worker secret; never committed). Tokens must be ≥16 chars:
 python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
-npx wrangler secret put KB_TOKENS
-#   paste e.g.: {"<token1>":{"label":"laptop","scope":"rw"},"<token2>":{"label":"ci-reader","scope":"ro"}}
-#   (an array form [{"token":"…","label":"…","scope":"rw"}] is also accepted; tokens must be ≥16 chars)
+npx wrangler secret put CLANKER_DRIVE_TOKENS
+#    paste e.g.: {"<token1>":{"label":"laptop","scope":"rw"},"<token2>":{"label":"ci-reader","scope":"ro"}}
 
-# 2. Optional: pin the DO near you (set before the first request ever creates it):
-#    edit wrangler.toml [vars] KB_LOCATION_HINT = "weur"   # wnam|enam|sam|weur|eeur|apac|oc|afr|me
+# 2. Optional: pin the Durable Object near you (set before the first request creates it):
+#    edit wrangler.toml [vars] CLANKER_DRIVE_LOCATION_HINT = "weur"  # wnam|enam|sam|weur|eeur|apac|oc|afr|me
 
-# 3. Optional: nightly R2 backups
-npx wrangler r2 bucket create kb-backups
-#    then uncomment the [[r2_buckets]] block (binding = "BACKUP_BUCKET") in wrangler.toml
+# 3. Optional: nightly R2 NDJSON backups
+#    npx wrangler r2 bucket create clanker-drive-backups
+#    uncomment [[r2_buckets]] (binding = "BACKUP_BUCKET") in wrangler.toml
 
-# 4. Deploy (regenerates the bundle first)
-npm run deploy                           # = npm run build:bundle && wrangler deploy
+# 4. Cross-compile all 6 Go binaries (macOS, Linux, Windows) and deploy atomically
+npm run deploy                           # = npm run build && wrangler deploy
 
-# 5. Install on each agent machine
-export KB_URL=https://kb.<your-subdomain>.workers.dev KB_TOKEN=<token>
-curl -fsSL -H "Authorization: Bearer $KB_TOKEN" "$KB_URL/install" | sh
-kb version && kb health
+# 5. Install on each machine
+#    macOS / Linux:
+export CLANKER_DRIVE_URL=https://clanker-drive.<your-subdomain>.workers.dev
+export CLANKER_DRIVE_TOKEN=<token>
+curl -fsSL -H "Authorization: Bearer $CLANKER_DRIVE_TOKEN" "$CLANKER_DRIVE_URL/install" | sh
+clanker-drive daemon install             # sets up launchd (macOS) or systemd --user (Linux)
+clanker-drive status
+
+#    Windows (PowerShell):
+$env:CLANKER_DRIVE_URL="https://clanker-drive.<your-subdomain>.workers.dev"
+$env:CLANKER_DRIVE_TOKEN="<token>"
+irm -Headers @{Authorization="Bearer $env:CLANKER_DRIVE_TOKEN"} "$env:CLANKER_DRIVE_URL/install.ps1" | iex
+clanker-drive daemon install             # sets up per-user Scheduled Task (ONLOGON)
+clanker-drive status
 ```
 
-The installer writes `~/.local/bin/kb`, `~/.agents/skills/kb/SKILL.md` and `~/.config/kb/config.json`
-(mode 0600), each via temp-file + `mv`. Overrides: `KB_BIN_DIR`, `KB_SKILL_DIR`, `XDG_CONFIG_HOME`. If your
-agent harness reads skills elsewhere (e.g. `~/.claude/skills/kb/`), symlink that directory to
-`~/.agents/skills/kb`.
+The installer detects your OS/arch, downloads `/bin/<os>-<arch>` (verified via `X-Clanker-Drive-SHA256`), and installs `clanker-drive` (`~/.local/bin/clanker-drive` or `%LOCALAPPDATA%\clanker-drive\bin\clanker-drive.exe`), `SKILL.md` (`~/.agents/skills/clanker-drive/SKILL.md`), and `config.json` (`~/.config/clanker-drive/config.json` mode `0600` or `%APPDATA%\clanker-drive\config.json`). Overrides: `CLANKER_DRIVE_BIN_DIR`, `CLANKER_DRIVE_SKILL_DIR`, `CLANKER_DRIVE_DIR`, `XDG_CONFIG_HOME`.
 
-**Rolling out a new CLI/skill:** edit `cli/kb` or `skill/SKILL.md`, run `npm run deploy`, commit
-`kb-version.json`. The build bumps `KB_VERSION`; every client sees the higher `X-KB-Version` on its next call
-and atomically swaps in the new CLI + SKILL.md (disable per-machine with `KB_NO_AUTO_UPDATE=1`).
+**Rolling out updates:** edit Go code or `skill/SKILL.md`, run `npm run deploy`, commit `version.json`. Existing clients see the higher `X-Clanker-Drive-Version` and print an upgrade hint; run `clanker-drive upgrade` to atomically swap the binary, update `SKILL.md`, and restart the background daemon.
 
-**Rotating a token:** `wrangler secret put KB_TOKENS` with the new map — takes effect immediately.
+**Rotating tokens:** `wrangler secret put CLANKER_DRIVE_TOKENS` takes effect immediately—including closing any hibernated WebSockets authenticated with a revoked token.
 
-**Backups/restore:** besides R2 NDJSON (`backups/YYYY-MM-DD.ndjson`, `backups/latest.ndjson`, triggered by
-the `17 3 * * *` cron or `POST /v1/backup`), Durable Object SQLite has 30-day point-in-time recovery.
-`kb export <dir>` / `kb import <dir> [--overwrite]` round-trip Markdown files with YAML frontmatter.
+## Sync behavior & guarantees
 
-## Data model
-
-| Table | Notes |
-|---|---|
-| `docs` | `path` PK, `summary`, `body`, `tags` (space-separated), `status`, `version`, `line_count`, `created_at`, `updated_at`, `review_at`, `archived` (`archived = path LIKE 'archive/%'`) |
-| `docs_fts` | standalone FTS5 (`porter unicode61`) over path/summary/tags/body, rewritten in the same `transactionSync` as every write |
-| `doc_versions` | append-only log: **every** write (create, put, patch, move, archive, link rewrite, import) appends the new state with `changed_by` = token label, so all previous states are preserved; history follows a doc across moves |
-
-Schema is migrated in the DO constructor under `blockConcurrencyWhile`. Cloudflare's DO SQLite rejects
-`PRAGMA user_version` (`SQLITE_AUTH`), so the schema version is read as `max(PRAGMA user_version, storage.kv)`
-and written to both — the KV value lives in Cloudflare's hidden `_cf_KV` table, not one of ours.
-
-Wikilinks (`[[path/to/doc.md]]`, also `[[path|alias]]`, `[[path#heading]]`, or without `.md`) are parsed on the
-fly — there is no links table.
-
-## API
-
-All routes require `Authorization: Bearer <token>`; every response carries `X-KB-Version: <int>`.
-Errors are `{"error": {"code", "message", "details?"}}`.
-
-| Route | Scope | Notes |
-|---|---|---|
-| `GET /install`, `/cli`, `/skill` | ro | installer script, CLI source, SKILL.md |
-| `GET /v1/tree?prefix=&summaries=0&all=0` | ro | `{count, paths}` or `{count, docs:[{path,summary}]}` |
-| `GET /v1/brief?project=` | ro | project index + docs + related hits, `tasks/active.md`, inbox count, root counts |
-| `GET /v1/doc?path=` | ro | doc + `links`, `backlinks`, `notices` (`broken_link`, `stale`, `review_due`, `near_cap`, `inbox`) |
-| `GET /v1/search?q=&prefix=&all=0&limit=10&raw=0` | ro | auto-quoted FTS5 + bm25; `LIKE` fallback (`mode: "like"`) |
-| `POST /v1/sql {query}` | ro | single read-only statement; runs in `transactionSync`, rolled back if `rowsWritten > 0`; ≤200 rows |
-| `GET /v1/history?path=&version=` | ro | version list or snapshot |
-| `GET /v1/health` | ro | inbox, stale (>60d / past `review_at`), near cap (>220 lines), broken links, orphans |
-| `GET /v1/export?format=json\|ndjson&history=0` | ro | docs incl. rendered `markdown` |
-| `PUT /v1/doc {path, body, summary, tags?, review_at?, status?, expected_version?, force_new?, change_note?}` | rw | create (201) / replace; 409 `version_required` / `version_conflict` / `near_duplicate` |
-| `PATCH /v1/doc {path, old_str?, new_str?, summary?, tags?, review_at?, status?, expected_version?, change_note?}` | rw | unique str_replace; 400 `no_match` (with nearest line) / `ambiguous_match`; no append |
-| `POST /v1/note {text, title?, tags?}` | rw | → `inbox/YYYY-MM-DD-<slug>.md` |
-| `POST /v1/move {from, to, change_note?}` | rw | rewrites inbound wikilinks in the same transaction |
-| `POST /v1/archive {path, unarchive?, change_note?}` | rw | `archive/<path>` and back; links rewritten too |
-| `POST /v1/import {docs, overwrite?}` | rw | records from export (structured or `{markdown}`); all-or-nothing validation |
-| `POST /v1/redact {path, version \| versions[], purge?}` | rw | blank (`[REDACTED]`) or delete historical versions; refuses the live version |
-| `POST /v1/backup` | rw | run the R2 backup now (no-op if unbound) |
-
-Guardrails: taxonomy (`projects/<slug>/<file>.md`, `domains/<slug>/<topic>.md`, `tasks/<topic>.md`,
-`inbox/<slug>.md`, `archive/<original>`), lowercase kebab-case, depth ≤ 3; summary 10–180 chars (lenient for
-`inbox/`); 300-line hard cap (413); secret rejection (AWS, OpenAI/Anthropic `sk-`, GitHub `ghp_`/`github_pat_`,
-Slack, PEM private keys, JWTs → 422).
+- **Pure folder:** `~/clanker-drive` contains only your files. Sync state (`manifest.json`, `status.json`, `sync.lock`, `daemon.lock`, `daemon.log`) lives in `~/.local/state/clanker-drive/` (`%LOCALAPPDATA%\clanker-drive\state` on Windows).
+- **Root-confined I/O:** All local sync reads, writes, renames, and deletes run through Go's `*os.Root` (`os.OpenRoot`) with symlink and path-traversal protection.
+- **Notify-only WebSocket + HTTP/2 sync:** WebSocket Hibernation carries only tiny ~100-byte `{type: "change", seq, ...}` hints (keeping idle DO cost ~$0); actual pulls use byte-paginated `GET /v1/changes?since=` and pushes use HTTP `PUT`/`DELETE`/`POST` over HTTP/2.
+- **Lossless conflicts:** If two machines edit the same file while offline, the local copy is saved to `<stem>.conflict-<device>-<YYYYMMDD-HHMMSS>-<hash6><ext>` (synced to all devices) and the canonical remote version is applied. All historical versions are also kept in `file_versions` (30-day + min 50 versions/path retention).
+- **Cross-OS safety:** UTF-8 NFC path normalization, case-insensitive live path uniqueness (supporting case-only `clanker-drive mv`), file-vs-directory prefix exclusion, and Windows reserved-name/character checks prevent macOS APFS ↔ Linux ext4 ↔ Windows NTFS collisions.
+- **Ignored & skipped:** OS/editor temp files (`.DS_Store`, `.git/`, `*.swp`, `*.tmp`, `.cd-tmp-*`), symlinks, non-UTF-8 files, and files > 2 MiB are skipped cleanly and surfaced in `clanker-drive status`.
 
 ## CLI
 
-`kb` reads `KB_URL`/`KB_TOKEN` from the environment, else `~/.config/kb/config.json`. The token is never a flag.
-Add `--json` to any command. Exit codes: `0` ok, `1` error, `2` usage, `3` conflict (409).
+Add `--json` to any command. Exit codes: `0` ok, `1` error, `2` usage, `3` conflict (`409`).
 
-```
-kb brief [project] [--no-detect]          kb put <path> --summary ".." [--tags ".."] [--review-in 14d]
-kb tree [prefix] [--summaries] [--all]           [--version N] [--new] [--note ".."] [--status draft] [--file F]
-kb read <path>                            kb patch <path> [--old ".." --new ".."] [--summary ..] [--tags ..]
-kb search <q> [--prefix P] [--all]               [--review-in ..] [--version N] [--note ..]
-          [--raw] [--limit N]             kb note "<text>"|- [--title ".."] [--tags ".."]
-kb sql "SELECT ..."                       kb mv <from> <to> [--note ..]
-kb history <path> [--version N]           kb archive <path> [--unarchive] [--note ..]
-kb health                                 kb redact <path> --version N [--version M] [--purge]
-kb export <dir> / kb import <dir> [--overwrite]
-kb upgrade [--force] / kb version
+```text
+Sync & daemon:
+  clanker-drive init [--url URL] [--token TOKEN] [--dir ~/clanker-drive] [--device NAME]
+  clanker-drive sync                                 One-shot two-way sync of ~/clanker-drive
+  clanker-drive daemon                               Run foreground live sync daemon
+  clanker-drive daemon install|uninstall|status|logs Manage launchd / systemd --user / Task Scheduler service
+  clanker-drive status                               Daemon state, conflicts, skipped files, server health
+
+Files (stateless — works without daemon):
+  clanker-drive ls [prefix]                          List live files
+  clanker-drive read <path>                          Print file content
+  clanker-drive write <path> [--file F] [--force]    Write from stdin or file
+  clanker-drive patch <path> --old A --new B         Unique string replace
+  clanker-drive rm <path> [--force]                  Delete file (recoverable via history)
+  clanker-drive mv <from> <to>                       Atomic rename / move (supports case-only rename)
+  clanker-drive search <query> [--prefix P] [--limit N]
+  clanker-drive history <path> [--seq N]             List versions or read historical snapshot
+  clanker-drive restore <path> --seq N               Restore a previous version (or undelete)
+
+Meta:
+  clanker-drive upgrade [--force]                    Download latest binary + SKILL.md (restarts daemon)
+  clanker-drive version
 ```
 
-`--review-in` accepts `14d`, `2w`, `3m`, `1y`, `YYYY-MM-DD`, or `none` (clears). For `--old` values starting
-with `-` and no space, use `--old=-value`.
+## API
+
+All routes require `Authorization: Bearer <token>`; authenticated responses carry `X-Clanker-Drive-Version: <int>`.
+
+| Route | Scope | Notes |
+|---|---|---|
+| `GET /install`, `/install.ps1`, `/skill`, `/bin/:target` | ro | Unix/Windows installers, `SKILL.md`, static Go binaries (`X-Clanker-Drive-SHA256`) |
+| `GET /v1/ws` | ro/rw | Notify-only WebSocket Hibernation channel |
+| `GET /v1/changes?since=&limit=&max_bytes=` | ro | Byte-paginated incremental change feed (includes tombstones) |
+| `GET /v1/files?prefix=` | ro | List live files |
+| `GET /v1/file?path=` | ro | Read file content + `seq` + `hash` |
+| `PUT /v1/file` | rw | Create/replace `{path, content, base_seq?, force?}` |
+| `PATCH /v1/file` | rw | Unique string replace `{path, old_str, new_str, base_seq?}` |
+| `DELETE /v1/file?path=&base_seq=&force=` | rw | Soft-delete (tombstone) |
+| `POST /v1/move` | rw | Atomic rename `{from, to, base_seq?}` |
+| `GET /v1/search?q=&prefix=&limit=` | ro | Auto-quoted FTS5 + substring fallback |
+| `GET /v1/history?path=&seq=` | ro | Version list or snapshot |
+| `GET /v1/health` | ro | File/version stats + connected WS clients |
+| `POST /v1/backup` | rw | Run version retention prune + optional R2 NDJSON backup |

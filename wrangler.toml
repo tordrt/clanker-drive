@@ -1,30 +1,36 @@
-name = "kb"
+name = "clanker-drive"
 main = "worker/src/index.ts"
 compatibility_date = "2026-11-15"
 workers_dev = true
 
+# Cross-compiled Go binaries served behind Worker bearer auth (/bin/:target).
+[assets]
+directory = "./dist/bin"
+binding = "ASSETS"
+run_worker_first = true
+
 # Single SQLite-backed Durable Object (singleton name "main").
 [[durable_objects.bindings]]
-name = "KB"
-class_name = "KnowledgeBaseDO"
+name = "DRIVE"
+class_name = "ClankerDriveDO"
 
 [[migrations]]
 tag = "v1"
-new_sqlite_classes = ["KnowledgeBaseDO"]
+new_sqlite_classes = ["ClankerDriveDO"]
 
 [vars]
 # Optional DO placement hint used when the singleton is first created:
 # wnam | enam | sam | weur | eeur | apac | oc | afr | me  (empty = automatic)
-KB_LOCATION_HINT = ""
+CLANKER_DRIVE_LOCATION_HINT = ""
 
-# Nightly NDJSON backup to R2 (no-op unless BACKUP_BUCKET is bound).
+# Nightly version retention prune + optional R2 NDJSON backup (no-op for R2 unless BACKUP_BUCKET is bound).
 [triggers]
 crons = ["17 3 * * *"]
 
-# Uncomment after `wrangler r2 bucket create kb-backups`:
+# Optional: uncomment after `wrangler r2 bucket create clanker-drive-backups`:
 # [[r2_buckets]]
 # binding = "BACKUP_BUCKET"
-# bucket_name = "kb-backups"
+# bucket_name = "clanker-drive-backups"
 
 [observability]
 enabled = true

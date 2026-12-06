@@ -1,0 +1,91 @@
+package sync
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+)
+
+type ManifestEntry struct {
+	Seq  int64  `json:"seq"`
+	Hash string `json:"hash"`
+}
+
+type Manifest struct {
+	LastSeq int64                    `json:"last_seq"`
+	Files   map[string]ManifestEntry `json:"files"`
+}
+
+func NewManifest() Manifest {
+	return Manifest{
+		LastSeq: 0,
+		Files:   make(map[string]ManifestEntry),
+	}
+}
+
+func ManifestPath(stateDir string) string {
+	return filepath.Join(stateDir, "manifest.json")
+}
+
+func LoadManifest(stateDir string) (Manifest, error) {
+	m := NewManifest()
+	raw, err := os.ReadFile(ManifestPath(stateDir))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return m, nil
+		}
+		return m, err
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return NewManifest(), err
+	}
+	if m.Files == nil {
+		m.Files = make(map[string]ManifestEntry)
+	}
+	return m, nil
+}
+
+func SaveManifest(stateDir string, m Manifest) error {
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+
+	dst := ManifestPath(stateDir)
+	tmp, err := os.CreateTemp(stateDir, ".manifest-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
