@@ -1,0 +1,16 @@
+# Test-only config: same Worker + DO, plus a local R2 bucket so backups can be exercised.
+name = "kb-test"
+main = "../worker/src/index.ts"
+compatibility_date = "2026-11-15"
+
+[[durable_objects.bindings]]
+name = "KB"
+class_name = "KnowledgeBaseDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["KnowledgeBaseDO"]
+
+[[r2_buckets]]
+binding = "BACKUP_BUCKET"
+bucket_name = "kb-test-backups"

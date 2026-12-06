@@ -1,0 +1,30 @@
+name = "kb"
+main = "worker/src/index.ts"
+compatibility_date = "2026-11-15"
+workers_dev = true
+
+# Single SQLite-backed Durable Object (singleton name "main").
+[[durable_objects.bindings]]
+name = "KB"
+class_name = "KnowledgeBaseDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["KnowledgeBaseDO"]
+
+[vars]
+# Optional DO placement hint used when the singleton is first created:
+# wnam | enam | sam | weur | eeur | apac | oc | afr | me  (empty = automatic)
+KB_LOCATION_HINT = ""
+
+# Nightly NDJSON backup to R2 (no-op unless BACKUP_BUCKET is bound).
+[triggers]
+crons = ["17 3 * * *"]
+
+# Uncomment after `wrangler r2 bucket create kb-backups`:
+# [[r2_buckets]]
+# binding = "BACKUP_BUCKET"
+# bucket_name = "kb-backups"
+
+[observability]
+enabled = true

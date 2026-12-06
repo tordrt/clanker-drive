@@ -1,0 +1,3 @@
+# Copy to .dev.vars for `wrangler dev`. NEVER commit real tokens.
+# In production: `wrangler secret put KB_TOKENS` (paste the JSON when prompted).
+KB_TOKENS={"dev-rw-token-change-me-0000":{"label":"dev-laptop","scope":"rw"},"dev-ro-token-change-me-0000":{"label":"dev-reader","scope":"ro"}}
