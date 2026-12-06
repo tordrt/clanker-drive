@@ -1,12 +1,15 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	gosync "sync"
 	"testing"
@@ -16,17 +19,27 @@ import (
 )
 
 type mockServer struct {
-	mu       gosync.Mutex
-	seq      int64
-	files    map[string]client.FileRecord
-	putHits  int
-	moveHits int
-	ops      []string
+	mu          gosync.Mutex
+	seq         int64
+	files       map[string]client.FileRecord
+	blobs       map[string][]byte
+	enableR2    bool
+	putHits     int
+	rawPutHits  int
+	commitHits  int
+	moveHits    int
+	ops         []string
 }
 
 func newMockServer() (*mockServer, *httptest.Server) {
+	return newMockServerOpts(true)
+}
+
+func newMockServerOpts(enableR2 bool) (*mockServer, *httptest.Server) {
 	ms := &mockServer{
-		files: make(map[string]client.FileRecord),
+		files:    make(map[string]client.FileRecord),
+		blobs:    make(map[string][]byte),
+		enableR2: enableR2,
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ms.mu.Lock()
@@ -50,6 +63,132 @@ func newMockServer() (*mockServer, *httptest.Server) {
 				LatestSeq: ms.seq,
 				HasMore:   false,
 			})
+
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/blob/"):
+			if !ms.enableR2 {
+				w.WriteHeader(503)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "blob_storage_not_configured", "message": "no R2"}})
+				return
+			}
+			hash := strings.TrimPrefix(r.URL.Path, "/v1/blob/")
+			data, ok := ms.blobs[hash]
+			if !ok {
+				w.WriteHeader(404)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "blob_not_found", "message": "not found"}})
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("X-Clanker-Drive-SHA256", hash)
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			_, _ = w.Write(data)
+
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/file/commit":
+			if !ms.enableR2 {
+				w.WriteHeader(501)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "blob_storage_not_configured", "message": "no R2"}})
+				return
+			}
+			var body struct {
+				Path        string `json:"path"`
+				Hash        string `json:"hash"`
+				Size        int64  `json:"size"`
+				ContentType string `json:"content_type"`
+				BaseSeq     *int64 `json:"base_seq"`
+				Force       bool   `json:"force"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			data, existsBlob := ms.blobs[body.Hash]
+			if !existsBlob || int64(len(data)) != body.Size {
+				w.WriteHeader(404)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "blob_missing", "message": "upload required"}})
+				return
+			}
+			ms.commitHits++
+			ms.ops = append(ms.ops, "COMMIT:"+body.Path)
+			existing, exists := ms.files[body.Path]
+			if !body.Force && body.BaseSeq != nil {
+				bs := *body.BaseSeq
+				if (bs == 0 && exists && !existing.Deleted && existing.Hash != body.Hash) ||
+					(bs > 0 && (!exists || existing.Deleted || (existing.Seq != bs && existing.Hash != body.Hash))) {
+					w.WriteHeader(409)
+					var cur any = existing
+					if !exists {
+						cur = nil
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"error": map[string]any{"code": "conflict", "message": "conflict", "details": map[string]any{"current": cur}},
+					})
+					return
+				}
+			}
+			ms.seq++
+			rec := client.FileRecord{
+				FileMeta: client.FileMeta{
+					Path:        body.Path,
+					Hash:        body.Hash,
+					Size:        body.Size,
+					Seq:         ms.seq,
+					Storage:     "r2",
+					ContentType: body.ContentType,
+					BlobKey:     "blobs/" + body.Hash,
+					UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
+					UpdatedBy:   "test",
+				},
+			}
+			ms.files[body.Path] = rec
+			_ = json.NewEncoder(w).Encode(rec)
+
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/file/raw":
+			if !ms.enableR2 {
+				w.WriteHeader(501)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "blob_storage_not_configured", "message": "no R2"}})
+				return
+			}
+			ms.rawPutHits++
+			p := r.URL.Query().Get("path")
+			force := r.URL.Query().Get("force") == "1"
+			var baseSeq *int64
+			if rawBS := r.URL.Query().Get("base_seq"); rawBS != "" {
+				if v, err := strconv.ParseInt(rawBS, 10, 64); err == nil {
+					baseSeq = &v
+				}
+			}
+			data, _ := io.ReadAll(r.Body)
+			h := SHA256Hex(data)
+			ms.ops = append(ms.ops, "RAWPUT:"+p)
+			existing, exists := ms.files[p]
+			if !force && baseSeq != nil {
+				bs := *baseSeq
+				if (bs == 0 && exists && !existing.Deleted && existing.Hash != h) ||
+					(bs > 0 && (!exists || existing.Deleted || (existing.Seq != bs && existing.Hash != h))) {
+					w.WriteHeader(409)
+					var cur any = existing
+					if !exists {
+						cur = nil
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"error": map[string]any{"code": "conflict", "message": "conflict", "details": map[string]any{"current": cur}},
+					})
+					return
+				}
+			}
+			ms.blobs[h] = data
+			ms.seq++
+			rec := client.FileRecord{
+				FileMeta: client.FileMeta{
+					Path:        p,
+					Hash:        h,
+					Size:        int64(len(data)),
+					Seq:         ms.seq,
+					Storage:     "r2",
+					ContentType: r.Header.Get("Content-Type"),
+					BlobKey:     "blobs/" + h,
+					UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
+					UpdatedBy:   "test",
+				},
+			}
+			ms.files[p] = rec
+			_ = json.NewEncoder(w).Encode(rec)
 
 		case r.Method == http.MethodPut && r.URL.Path == "/v1/file":
 			ms.putHits++
@@ -110,7 +249,7 @@ func newMockServer() (*mockServer, *httptest.Server) {
 				FileMeta: client.FileMeta{
 					Path:      body.Path,
 					Hash:      h,
-					Size:      len(body.Content),
+					Size:      int64(len(body.Content)),
 					Seq:       ms.seq,
 					Deleted:   false,
 					UpdatedAt: time.Now().UTC().Format(time.RFC3339),
@@ -206,7 +345,7 @@ func TestInboundChangeDoesNotBlindlyOverwriteDirtyLocalFile(t *testing.T) {
 		FileMeta: client.FileMeta{
 			Path: "doc.md",
 			Hash: SHA256Hex([]byte("remote-v2\n")),
-			Size: len("remote-v2\n"),
+			Size: int64(len("remote-v2\n")),
 			Seq:  ms.seq,
 		},
 		Content: "remote-v2\n",
@@ -294,8 +433,8 @@ func TestRemoteDeletePreservesDirtyLocalEdit(t *testing.T) {
 	}
 }
 
-func TestSkipsSymlinksNonUTF8AndNoEchoLoop(t *testing.T) {
-	ms, srv := newMockServer()
+func TestSkipsSymlinksNoR2FallbackAndNoEchoLoop(t *testing.T) {
+	ms, srv := newMockServerOpts(false) // simulate server without DRIVE_BUCKET
 	defer srv.Close()
 
 	dir := t.TempDir()
@@ -305,8 +444,10 @@ func TestSkipsSymlinksNonUTF8AndNoEchoLoop(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Valid file, non-UTF8 binary, and symlink.
+	// Small UTF-8, >256 KiB UTF-8 (should fall back to JSON PutFile!), non-UTF8 binary (skipped without R2), and symlink.
 	_ = os.WriteFile(filepath.Join(dir, "ok.md"), []byte("hello\n"), 0o644)
+	bigText := strings.Repeat("utf8 line\n", 30_000) // ~300 KiB > InlineMaxBytes, <= 2 MiB
+	_ = os.WriteFile(filepath.Join(dir, "big.md"), []byte(bigText), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "bin.dat"), []byte{0xff, 0xfe, 0x00, 0x01}, 0o644)
 	_ = os.Symlink("/etc/hosts", filepath.Join(dir, "link.md"))
 
@@ -314,11 +455,11 @@ func TestSkipsSymlinksNonUTF8AndNoEchoLoop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sum.Pushed != 1 {
-		t.Fatalf("expected 1 push, got %d", sum.Pushed)
+	if sum.Pushed != 2 {
+		t.Fatalf("expected 2 pushes (ok.md + big.md fallback), got %d (skipped=%v)", sum.Pushed, sum.Skipped)
 	}
-	if !strings.Contains(sum.Skipped["bin.dat"], "non-utf8") {
-		t.Fatalf("expected bin.dat skipped as non-utf8, got %v", sum.Skipped)
+	if sum.Skipped["bin.dat"] != "blob-storage-not-configured" {
+		t.Fatalf("expected bin.dat skipped as blob-storage-not-configured, got %v", sum.Skipped)
 	}
 	if sum.Skipped["link.md"] != "symlink" {
 		t.Fatalf("expected link.md skipped as symlink, got %v", sum.Skipped)
@@ -337,6 +478,80 @@ func TestSkipsSymlinksNonUTF8AndNoEchoLoop(t *testing.T) {
 	ms.mu.Unlock()
 	if hitsAfter != hitsBefore {
 		t.Fatalf("echo loop detected: putHits grew from %d to %d", hitsBefore, hitsAfter)
+	}
+}
+
+func TestBinaryR2SyncConflictAndResurrect(t *testing.T) {
+	ms, srv := newMockServerOpts(true)
+	defer srv.Close()
+
+	dir := t.TempDir()
+	stateDir := t.TempDir()
+	eng, err := NewEngine(client.New(srv.URL, "test-token"), dir, stateDir, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.Now = func() time.Time { return time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC) }
+
+	// 1. Push a binary PNG-like payload -> goes through PUT /v1/file/raw.
+	binV1 := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x01}
+	_ = os.WriteFile(filepath.Join(dir, "img.png"), binV1, 0o644)
+	sum, err := eng.SyncAll(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Pushed != 1 || ms.rawPutHits != 1 {
+		t.Fatalf("expected 1 raw push, got pushed=%d rawPutHits=%d", sum.Pushed, ms.rawPutHits)
+	}
+
+	// 2. Simultaneous remote binary update + dirty local binary edit -> lossless binary .conflict-*.png!
+	binRemote := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xaa, 0xbb, 0xcc}
+	binLocal := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xde, 0xad, 0xbe, 0xef}
+	remoteHash := SHA256Hex(binRemote)
+	ms.mu.Lock()
+	ms.blobs[remoteHash] = binRemote
+	ms.seq++
+	ms.files["img.png"] = client.FileRecord{
+		FileMeta: client.FileMeta{
+			Path: "img.png", Hash: remoteHash, Size: int64(len(binRemote)), Seq: ms.seq,
+			Storage: "r2", ContentType: "image/png", BlobKey: "blobs/" + remoteHash,
+		},
+	}
+	ms.mu.Unlock()
+	_ = os.WriteFile(filepath.Join(dir, "img.png"), binLocal, 0o644)
+
+	sum, err = eng.SyncAll(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sum.Conflicts) != 1 {
+		t.Fatalf("expected 1 binary conflict, got %v", sum.Conflicts)
+	}
+	gotImg, _ := os.ReadFile(filepath.Join(dir, "img.png"))
+	if !bytes.Equal(gotImg, binRemote) {
+		t.Fatalf("expected img.png to converge to remote binary")
+	}
+	gotConflict, _ := os.ReadFile(filepath.Join(dir, sum.Conflicts[0]))
+	if !bytes.Equal(gotConflict, binLocal) {
+		t.Fatalf("expected conflict copy to preserve local binary")
+	}
+
+	// 3. Server deletes img.png while local edits it -> resurrect via PutFileRaw (not empty PutFile!).
+	ms.mu.Lock()
+	ms.seq++
+	ms.files["img.png"] = client.FileRecord{FileMeta: client.FileMeta{Path: "img.png", Seq: ms.seq, Deleted: true}}
+	ms.mu.Unlock()
+	binResurrect := []byte{0x00, 0x01, 0x02, 0xff, 0x99}
+	_ = os.WriteFile(filepath.Join(dir, "img.png"), binResurrect, 0o644)
+	if _, err := eng.SyncAll(context.Background()); err != nil {
+		t.Fatalf("binary resurrect failed: %v", err)
+	}
+	ms.mu.Lock()
+	resurrected := ms.files["img.png"]
+	resurrectedBytes := ms.blobs[resurrected.Hash]
+	ms.mu.Unlock()
+	if resurrected.Deleted || !bytes.Equal(resurrectedBytes, binResurrect) {
+		t.Fatalf("expected binary resurrect to preserve bytes, got %+v", resurrected)
 	}
 }
 
@@ -536,7 +751,7 @@ func TestConcurrentRemoteEditPlusLocalCaseOnlyRenameDoesNotOverwriteRemote(t *te
 		FileMeta: client.FileMeta{
 			Path: "Notes.md",
 			Hash: SHA256Hex([]byte("remote-v2\n")),
-			Size: len("remote-v2\n"),
+			Size: int64(len("remote-v2\n")),
 			Seq:  ms.seq,
 		},
 		Content: "remote-v2\n",

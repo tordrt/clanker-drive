@@ -56,4 +56,25 @@ func TestSplitArgsEdgeCases(t *testing.T) {
 	if !reflect.DeepEqual(pos, []string{"--prefix", "--json"}) {
 		t.Fatalf("unexpected pos: %v", pos)
 	}
+
+	// New read/ls/write flags (-o, --out, -l, --long, --content-type) are parsed as flags.
+	flags, pos, _ = splitArgs(
+		[]string{"photos/cat.png", "-o", "/tmp/cat.png"},
+		map[string]bool{"o": true, "out": true},
+		nil,
+		false,
+	)
+	if !reflect.DeepEqual(flags, []string{"-o", "/tmp/cat.png"}) || !reflect.DeepEqual(pos, []string{"photos/cat.png"}) {
+		t.Fatalf("unexpected read splitArgs: flags=%v pos=%v", flags, pos)
+	}
+
+	flags, pos, _ = splitArgs(
+		[]string{"-l", "photos/"},
+		nil,
+		map[string]bool{"l": true, "long": true},
+		false,
+	)
+	if !reflect.DeepEqual(flags, []string{"-l"}) || !reflect.DeepEqual(pos, []string{"photos/"}) {
+		t.Fatalf("unexpected ls splitArgs: flags=%v pos=%v", flags, pos)
+	}
 }

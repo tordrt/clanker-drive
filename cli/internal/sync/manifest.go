@@ -5,15 +5,19 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 type ManifestEntry struct {
-	Seq  int64  `json:"seq"`
-	Hash string `json:"hash"`
+	Seq     int64  `json:"seq"`
+	Hash    string `json:"hash"`
+	Size    int64  `json:"size,omitempty"`
+	ModTime int64  `json:"mtime,omitempty"`
 }
 
 type Manifest struct {
 	LastSeq int64                    `json:"last_seq"`
+	SavedAt int64                    `json:"saved_at,omitempty"`
 	Files   map[string]ManifestEntry `json:"files"`
 }
 
@@ -49,6 +53,9 @@ func LoadManifest(stateDir string) (Manifest, error) {
 func SaveManifest(stateDir string, m Manifest) error {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return err
+	}
+	if m.SavedAt == 0 {
+		m.SavedAt = time.Now().UnixNano()
 	}
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {

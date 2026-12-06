@@ -74,6 +74,16 @@ test("full Worker + SQLite DO + Go CLI + 2-daemon live sync E2E", async (t) => {
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "clanker-drive-e2e-"));
   const persistDir = path.join(tmpRoot, "wrangler-state");
+  const r2ConfigPath = path.join(tmpRoot, "wrangler.r2.toml");
+  const baseToml = fs.readFileSync(path.join(ROOT, "wrangler.toml"), "utf8");
+  const r2Toml =
+    baseToml
+      .replace('main = "worker/src/index.ts"', `main = "${path.join(ROOT, "worker", "src", "index.ts")}"`)
+      .replace('directory = "./dist/bin"', `directory = "${path.join(ROOT, "dist", "bin")}"`) +
+    `\n[[r2_buckets]]\nbinding = "DRIVE_BUCKET"\nbucket_name = "clanker-drive-blobs-test"\n` +
+    `\n[[r2_buckets]]\nbinding = "BACKUP_BUCKET"\nbucket_name = "clanker-drive-backups-test"\n`;
+  fs.writeFileSync(r2ConfigPath, r2Toml, "utf8");
+
   const port = await getFreePort();
   const baseUrl = `http://127.0.0.1:${port}`;
 
@@ -87,6 +97,8 @@ test("full Worker + SQLite DO + Go CLI + 2-daemon live sync E2E", async (t) => {
     [
       "dev",
       "--local",
+      "--config",
+      r2ConfigPath,
       "--ip",
       "127.0.0.1",
       "--port",
@@ -95,6 +107,8 @@ test("full Worker + SQLite DO + Go CLI + 2-daemon live sync E2E", async (t) => {
       persistDir,
       "--var",
       `CLANKER_DRIVE_TOKENS:${tokensJson}`,
+      "--var",
+      "CLANKER_DRIVE_ALLOW_SHORT_GC_GRACE:1",
     ],
     {
       cwd: ROOT,
@@ -437,6 +451,217 @@ test("full Worker + SQLite DO + Go CLI + 2-daemon live sync E2E", async (t) => {
   const hyphenSearch = JSON.parse(runDrive(["search", "- [x]", "--json"], cliEnv));
   assert.ok(hyphenSearch.hits.some((h) => h.path === "tasks/active.md"));
 
+  // -------------------------------------------------------------------------
+  // 5. Hybrid R2 binary & large file E2E (streaming, conflicts, restore, GC)
+  // -------------------------------------------------------------------------
+  const healthR2 = await (
+    await fetch(`${baseUrl}/v1/health`, { headers: { Authorization: `Bearer ${RO_TOKEN}` } })
+  ).json();
+  assert.equal(healthR2.blob_storage, true, "DRIVE_BUCKET should be enabled in R2 E2E test");
+
+  // 5a. Corrupt SHA-256 raw upload must be rejected and never committed.
+  const corruptPut = await fetch(`${baseUrl}/v1/file/raw?path=media/corrupt.bin`, {
+    method: "PUT",
+    headers: {
+      Authorization: `Bearer ${RW_TOKEN}`,
+      "Content-Type": "application/octet-stream",
+      "Content-Length": "4",
+      "X-Clanker-Drive-SHA256": "0".repeat(64),
+    },
+    body: new Uint8Array([1, 2, 3, 4]),
+  });
+  assert.equal(corruptPut.status, 400);
+  const corruptCheck = await fetch(`${baseUrl}/v1/file?path=media/corrupt.bin`, {
+    headers: { Authorization: `Bearer ${RO_TOKEN}` },
+  });
+  assert.equal(corruptCheck.status, 404);
+
+  // 5b. Binary file (PNG header + invalid UTF-8 bytes) dropped in Device A -> syncs to Device B!
+  const pngV1 = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe]),
+    crypto.randomBytes(64 * 1024),
+  ]);
+  fs.mkdirSync(path.join(dirA, "media"), { recursive: true });
+  fs.writeFileSync(path.join(dirA, "media", "Screenshot.png"), pngV1);
+  await waitUntil(
+    () =>
+      fs.existsSync(path.join(dirB, "media", "Screenshot.png")) &&
+      fs.readFileSync(path.join(dirB, "media", "Screenshot.png")).equals(pngV1),
+    8_000,
+    "binary PNG live sync A -> B",
+  );
+
+  // Verify stored in R2, searchable by filename, and patch is rejected with 400 not_patchable.
+  const pngMeta = JSON.parse(runDrive(["read", "media/Screenshot.png", "--json"], cliEnv));
+  assert.equal(pngMeta.storage, "r2");
+  assert.equal(pngMeta.content_type, "image/png");
+  assert.equal(pngMeta.content, "");
+
+  const pngSearch = JSON.parse(runDrive(["search", "Screenshot", "--json"], cliEnv));
+  assert.ok(pngSearch.hits.some((h) => h.path === "media/Screenshot.png" && h.storage === "r2"));
+
+  const badPatch = await fetch(`${baseUrl}/v1/file`, {
+    method: "PATCH",
+    headers: { Authorization: `Bearer ${RW_TOKEN}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ path: "media/Screenshot.png", old_str: "PNG", new_str: "JPG" }),
+  });
+  assert.equal(badPatch.status, 400);
+  const badPatchJson = await badPatch.json();
+  assert.equal(badPatchJson.error.code, "not_patchable");
+
+  // CLI read --out and write --file round-trip for binary files.
+  const outPng = path.join(tmpRoot, "downloaded.png");
+  runDrive(["read", "media/Screenshot.png", "--out", outPng], cliEnv);
+  assert.ok(fs.readFileSync(outPng).equals(pngV1), "CLI read --out must be byte-identical");
+
+  // Case-only move of R2 file works metadata-only.
+  runDrive(["mv", "media/Screenshot.png", "media/screenshot.png"], cliEnv);
+  const pngMovedMeta = JSON.parse(runDrive(["read", "media/screenshot.png", "--json"], cliEnv));
+  assert.equal(pngMovedMeta.storage, "r2");
+  assert.equal(pngMovedMeta.hash, pngMeta.hash);
+
+  // Overwrite screenshot.png with v2, then restore v1 via server-side POST /v1/restore!
+  const pngV2Path = path.join(tmpRoot, "v2.png");
+  const pngV2 = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]), crypto.randomBytes(16 * 1024)]);
+  fs.writeFileSync(pngV2Path, pngV2);
+  runDrive(["write", "media/screenshot.png", "--file", pngV2Path, "--force"], cliEnv);
+  const pngHist = JSON.parse(runDrive(["history", "media/screenshot.png", "--json"], cliEnv));
+  const v1Seq = pngHist.versions[pngHist.versions.length - 1].seq;
+  runDrive(["restore", "media/screenshot.png", "--seq", String(v1Seq)], cliEnv);
+  const restoredPng = path.join(tmpRoot, "restored.png");
+  runDrive(["read", "media/screenshot.png", "--out", restoredPng], cliEnv);
+  assert.ok(fs.readFileSync(restoredPng).equals(pngV1), "restored binary must match v1 bytes");
+
+  // 5c. Large UTF-8 file (> 256 KiB) routes to R2 and syncs A -> B.
+  const bigLog = "2026-12-06 INFO large log entry line\n".repeat(9000); // ~333 KiB > 256 KiB
+  fs.writeFileSync(path.join(dirA, "logs.txt"), bigLog, "utf8");
+  await waitUntil(
+    () =>
+      fs.existsSync(path.join(dirB, "logs.txt")) &&
+      fs.readFileSync(path.join(dirB, "logs.txt"), "utf8") === bigLog,
+    8_000,
+    "large UTF-8 file (>256 KiB) sync A -> B",
+  );
+  const bigMeta = JSON.parse(runDrive(["read", "logs.txt", "--json"], cliEnv));
+  assert.equal(bigMeta.storage, "r2");
+
+  // 5d. Offline binary conflict -> lossless binary .conflict-desktop-*.png on both devices.
+  await waitUntil(
+    () =>
+      fs.existsSync(path.join(dirB, "media", "screenshot.png")) &&
+      fs.readFileSync(path.join(dirB, "media", "screenshot.png")).equals(pngV1),
+    8_000,
+    "Device B has restored screenshot.png before offline test",
+  );
+  daemonB.kill("SIGTERM");
+  await new Promise((r) => setTimeout(r, 400));
+
+  const pngAEdit = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xaa]), crypto.randomBytes(8 * 1024)]);
+  const pngBEdit = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xbb]), crypto.randomBytes(8 * 1024)]);
+  fs.writeFileSync(path.join(dirA, "media", "screenshot.png"), pngAEdit);
+  await waitUntil(async () => {
+    const r = await fetch(`${baseUrl}/v1/file?path=media/screenshot.png`, {
+      headers: { Authorization: `Bearer ${RO_TOKEN}` },
+    });
+    const f = await r.json();
+    return f.hash === crypto.createHash("sha256").update(pngAEdit).digest("hex");
+  }, 8_000, "Device A binary edit committed");
+
+  fs.writeFileSync(path.join(dirB, "media", "screenshot.png"), pngBEdit);
+  daemonB = startDaemon(envB, (s) => (daemonBLogs += s));
+
+  let binConflictName = "";
+  await waitUntil(() => {
+    const files = fs.readdirSync(path.join(dirB, "media"));
+    const found = files.find((f) => f.includes(".conflict-desktop-") && f.endsWith(".png"));
+    if (found) {
+      binConflictName = found;
+      return true;
+    }
+    return false;
+  }, 8_000, "binary conflict file created on B");
+
+  assert.ok(fs.readFileSync(path.join(dirB, "media", "screenshot.png")).equals(pngAEdit));
+  assert.ok(fs.readFileSync(path.join(dirB, "media", binConflictName)).equals(pngBEdit));
+  await waitUntil(
+    () =>
+      fs.existsSync(path.join(dirA, "media", binConflictName)) &&
+      fs.readFileSync(path.join(dirA, "media", binConflictName)).equals(pngBEdit),
+    8_000,
+    "binary conflict file synced to Device A",
+  );
+
+  // 5e. Nightly maintenance & safe R2 GC endpoint.
+  const backupResp = await (
+    await fetch(`${baseUrl}/v1/backup?gc_grace_ms=0`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${RW_TOKEN}` },
+    })
+  ).json();
+  assert.equal(backupResp.backed_up, true);
+  assert.ok(backupResp.gc_blobs_scanned >= 1, "R2 GC should scan blobs/");
+  assert.equal(backupResp.gc_blobs_deleted, 0, "live and versioned blobs must NOT be deleted by GC");
+
   // Keep daemonA referenced so linter/GC stays happy.
   assert.ok(daemonA.pid > 0);
+});
+
+test("graceful zero-R2 fallback when DRIVE_BUCKET is not bound", async (t) => {
+  assert.ok(fs.existsSync(DRIVE_BIN), `Expected built Go binary at ${DRIVE_BIN}`);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "clanker-drive-nor2-"));
+  const persistDir = path.join(tmpRoot, "wrangler-state");
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const tokensJson = JSON.stringify({ [RW_TOKEN]: { label: "test-rw", scope: "rw" } });
+
+  // Uses default wrangler.toml (DRIVE_BUCKET commented out).
+  const wrangler = spawn(
+    path.join(ROOT, "node_modules", ".bin", "wrangler"),
+    [
+      "dev",
+      "--local",
+      "--ip",
+      "127.0.0.1",
+      "--port",
+      String(port),
+      "--persist-to",
+      persistDir,
+      "--var",
+      `CLANKER_DRIVE_TOKENS:${tokensJson}`,
+      "--var",
+      "CLANKER_DRIVE_ALLOW_SHORT_GC_GRACE:1",
+    ],
+    { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  t.after(async () => {
+    try {
+      wrangler.kill("SIGTERM");
+    } catch {}
+    await new Promise((r) => setTimeout(r, 300));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  await waitForServer(baseUrl);
+  const h = await (await fetch(`${baseUrl}/v1/health`, { headers: { Authorization: `Bearer ${RW_TOKEN}` } })).json();
+  assert.equal(h.blob_storage, false);
+
+  const syncDir = path.join(tmpRoot, "sync");
+  const stateDir = path.join(tmpRoot, "state");
+  fs.mkdirSync(syncDir, { recursive: true });
+  const bigUtf8 = "fallback utf8 line\n".repeat(16_000); // ~304 KiB (>256 KiB, <=2 MiB)
+  fs.writeFileSync(path.join(syncDir, "big.md"), bigUtf8, "utf8");
+  fs.writeFileSync(path.join(syncDir, "photo.bin"), Buffer.from([0x00, 0xff, 0xfe, 0x01]));
+
+  const syncOut = JSON.parse(
+    runDrive(["sync", "--json"], {
+      CLANKER_DRIVE_URL: baseUrl,
+      CLANKER_DRIVE_TOKEN: RW_TOKEN,
+      CLANKER_DRIVE_DIR: syncDir,
+      CLANKER_DRIVE_STATE_DIR: stateDir,
+      CLANKER_DRIVE_NO_UPGRADE_HINT: "1",
+    }),
+  );
+  assert.equal(syncOut.pushed, 1, "304 KiB UTF-8 file should succeed via zero-R2 JSON fallback");
+  assert.equal(syncOut.skipped["photo.bin"], "blob-storage-not-configured");
 });

@@ -2,7 +2,7 @@
 
 A self-contained, live-synced Markdown drive for AI agents: a **single Cloudflare SQLite Durable Object** acting as the always-on sync hub, paired with a **single static Go binary (`clanker-drive`)** that keeps a plain local folder (`~/clanker-drive`) synced in real time across all your machines—plus a **stateless CLI** over the exact same backend for ephemeral/remote boxes.
 
-Built for plain UTF-8 text and Markdown notes (up to 2 MiB per file): no guardrails, no required frontmatter, no rigid taxonomy, no Git, no MCP, no FUSE, no mandatory R2.
+Built with **hybrid storage**: small UTF-8 text and Markdown notes (`<= 256 KiB`) stay inline in the SQLite Durable Object for 1-RTT sync, `PATCH`, and FTS5 full-text search; arbitrary binary files (photos, screenshots, PDFs, archives) and large files (up to **95 MiB**) stream directly to content-addressed **Cloudflare R2** (`DRIVE_BUCKET`, optional—falls back gracefully to UTF-8 `<= 2 MiB` on Free-plan deployments without R2).
 
 ```text
 Persistent machines (macOS, Linux, Windows):
@@ -86,7 +86,13 @@ npx wrangler secret put CLANKER_DRIVE_TOKENS
 # 2. Optional: pin the Durable Object near you (set before the first request creates it):
 #    edit wrangler.toml [vars] CLANKER_DRIVE_LOCATION_HINT = "weur"  # wnam|enam|sam|weur|eeur|apac|oc|afr|me
 
-# 3. Optional: nightly R2 NDJSON backups
+# 3. Optional: R2 blob storage for arbitrary binaries & large files (up to 95 MiB)
+#    npx wrangler r2 bucket create clanker-drive-blobs
+#    uncomment [[r2_buckets]] (binding = "DRIVE_BUCKET") in wrangler.toml
+#    (Optional tuning vars in wrangler.toml: CLANKER_DRIVE_INLINE_MAX_BYTES,
+#     CLANKER_DRIVE_MAX_FILE_BYTES, CLANKER_DRIVE_PRESSURE_BYTES)
+
+# 4. Optional: nightly R2 NDJSON backups (inline text + R2 blob_key metadata pointers)
 #    npx wrangler r2 bucket create clanker-drive-backups
 #    uncomment [[r2_buckets]] (binding = "BACKUP_BUCKET") in wrangler.toml
 
@@ -122,7 +128,7 @@ The installer detects your OS/arch, downloads `/bin/<os>-<arch>` (verified via `
 - **Notify-only WebSocket + HTTP/2 sync:** WebSocket Hibernation carries only tiny ~100-byte `{type: "change", seq, ...}` hints (keeping idle DO cost ~$0); actual pulls use byte-paginated `GET /v1/changes?since=` and pushes use HTTP `PUT`/`DELETE`/`POST` over HTTP/2.
 - **Lossless conflicts:** If two machines edit the same file while offline, the local copy is saved to `<stem>.conflict-<device>-<YYYYMMDD-HHMMSS>-<hash6><ext>` (synced to all devices) and the canonical remote version is applied. All historical versions are also kept in `file_versions` (30-day + min 50 versions/path retention).
 - **Cross-OS safety:** UTF-8 NFC path normalization, case-insensitive live path uniqueness (supporting case-only `clanker-drive mv`), file-vs-directory prefix exclusion, and Windows reserved-name/character checks prevent macOS APFS ↔ Linux ext4 ↔ Windows NTFS collisions.
-- **Ignored & skipped:** OS/editor temp files (`.DS_Store`, `.git/`, `*.swp`, `*.tmp`, `.cd-tmp-*`), symlinks, non-UTF-8 files, and files > 2 MiB are skipped cleanly and surfaced in `clanker-drive status`.
+- **Ignored & skipped:** OS/editor temp files (`.DS_Store`, `.git/`, `*.swp`, `*.tmp`, `.cd-tmp-*`), symlinks, and files exceeding `MAX_FILE_BYTES` (95 MiB with R2, or non-UTF-8 / > 2 MiB when `DRIVE_BUCKET` is not bound) are skipped cleanly and surfaced in `clanker-drive status`.
 
 ## CLI
 
@@ -162,12 +168,16 @@ All routes require `Authorization: Bearer <token>`; authenticated responses carr
 | `GET /v1/ws` | ro/rw | Notify-only WebSocket Hibernation channel |
 | `GET /v1/changes?since=&limit=&max_bytes=` | ro | Byte-paginated incremental change feed (includes tombstones) |
 | `GET /v1/files?prefix=` | ro | List live files |
-| `GET /v1/file?path=` | ro | Read file content + `seq` + `hash` |
-| `PUT /v1/file` | rw | Create/replace `{path, content, base_seq?, force?}` |
-| `PATCH /v1/file` | rw | Unique string replace `{path, old_str, new_str, base_seq?}` |
+| `GET /v1/file?path=[&raw=1]` | ro | Read file metadata/content (`raw=1` streams raw bytes) |
+| `GET /v1/blob/:hash` | ro | Zero-copy stream of content-addressed R2 blob |
+| `PUT /v1/file` | rw | Create/replace UTF-8 text `{path, content, base_seq?, force?}` |
+| `PUT /v1/file/raw?path=` | rw | Streaming upload to R2 (`Content-Length` + `X-Clanker-Drive-SHA256`) |
+| `POST /v1/file/commit` | rw | 0-byte dedup commit when R2 blob already exists |
+| `PATCH /v1/file` | rw | Unique string replace `{path, old_str, new_str, base_seq?}` (inline text) |
+| `POST /v1/restore` | rw | Server-side restore `{path, seq}` (inline or R2) |
 | `DELETE /v1/file?path=&base_seq=&force=` | rw | Soft-delete (tombstone) |
-| `POST /v1/move` | rw | Atomic rename `{from, to, base_seq?}` |
-| `GET /v1/search?q=&prefix=&limit=` | ro | Auto-quoted FTS5 + substring fallback |
-| `GET /v1/history?path=&seq=` | ro | Version list or snapshot |
-| `GET /v1/health` | ro | File/version stats + connected WS clients |
-| `POST /v1/backup` | rw | Run version retention prune + optional R2 NDJSON backup |
+| `POST /v1/move` | rw | Atomic rename `{from, to, base_seq?}` (metadata-only for R2) |
+| `GET /v1/search?q=&prefix=&limit=` | ro | Auto-quoted FTS5 + substring fallback (full text for inline, path for R2) |
+| `GET /v1/history?path=&seq=[&raw=1]` | ro | Version list or snapshot (`raw=1` streams raw bytes) |
+| `GET /v1/health` | ro | File/version stats, DO SQLite size, R2 capabilities, connected WS clients |
+| `POST /v1/backup[?gc_grace_ms=]` | rw | Run version retention prune, DO pressure version offload, safe R2 blob GC, and optional R2 NDJSON backup (note: NDJSON stores `blob_key` pointers for R2 files, not binary payloads) |

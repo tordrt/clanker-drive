@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"mime"
+	"net/http"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -15,9 +17,12 @@ import (
 )
 
 const (
-	MaxFileBytes     = 2 * 1024 * 1024 // 2 MiB
-	MaxPathBytes     = 512
-	MaxBasenameBytes = 255
+	InlineMaxBytes       = 256 * 1024       // 256 KiB inline cap when R2 is bound
+	LegacyInlineMaxBytes = 2 * 1024 * 1024  // 2 MiB fallback when R2 is unbound
+	MaxFileBytes         = 95 * 1024 * 1024 // 95 MiB single-request streaming cap
+	MaxDownloadBytes     = 256 * 1024 * 1024
+	MaxPathBytes         = 512
+	MaxBasenameBytes     = 255
 )
 
 var (
@@ -28,6 +33,48 @@ var (
 func SHA256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+// DetectContentType determines a clean MIME type from extension, sniffed bytes, and UTF-8 flag.
+func DetectContentType(relPath string, sniff []byte, isUTF8 bool) string {
+	ext := strings.ToLower(path.Ext(relPath))
+	switch ext {
+	case ".md", ".markdown":
+		return "text/markdown; charset=utf-8"
+	case ".txt", ".log", ".csv", ".tsv", ".yaml", ".yml", ".toml", ".ini", ".env":
+		if isUTF8 {
+			return "text/plain; charset=utf-8"
+		}
+	case ".json":
+		return "application/json; charset=utf-8"
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".svg":
+		return "image/svg+xml"
+	case ".pdf":
+		return "application/pdf"
+	}
+	if ext != "" {
+		if t := mime.TypeByExtension(ext); t != "" {
+			return t
+		}
+	}
+	if len(sniff) > 0 {
+		detected := http.DetectContentType(sniff)
+		if detected != "application/octet-stream" {
+			return detected
+		}
+	}
+	if isUTF8 {
+		return "text/plain; charset=utf-8"
+	}
+	return "application/octet-stream"
 }
 
 // IsIgnoredName reports whether a single path segment (file or directory name)

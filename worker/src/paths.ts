@@ -1,9 +1,15 @@
 // Path normalization, cross-OS safety checks, hashing, and FTS5 query quoting.
 // Pure module — unit-testable outside workerd.
 
-export const MAX_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const MAX_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB legacy/no-R2 inline cap
+export const DEFAULT_INLINE_MAX_BYTES = 256 * 1024; // 256 KiB inline cap when R2 is bound
+export const DEFAULT_MAX_FILE_BYTES = 95 * 1024 * 1024; // 95 MiB single-request streaming cap
+export const DEFAULT_PRESSURE_BYTES = 7_500_000_000; // 7.5 GB DO SQLite pressure valve (Workers Paid 10 GB cap)
+export const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 export const MAX_PATH_BYTES = 512;
 export const MAX_QUERY_CHARS = 256;
+export const DEFAULT_TEXT_CONTENT_TYPE = "text/plain; charset=utf-8";
+export const DEFAULT_BINARY_CONTENT_TYPE = "application/octet-stream";
 
 const WINDOWS_INVALID_CHARS_RE = /[<>:"|?*]/;
 const WINDOWS_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
@@ -106,18 +112,48 @@ export function parentPrefixes(pathLower: string): string[] {
 }
 
 /** Validate UTF-8 text content and return exact byte size. */
-export function validateContent(input: unknown): { content: string; size: number } {
+export function validateContent(input: unknown, maxBytes = MAX_FILE_BYTES): { content: string; size: number } {
   if (typeof input !== "string") {
     throw new DriveError(400, "invalid_content", "content must be a string");
   }
   const size = utf8ByteLength(input);
-  if (size > MAX_FILE_BYTES) {
-    throw new DriveError(413, "file_too_large", `file exceeds ${MAX_FILE_BYTES} bytes (${size} bytes)`, {
+  if (size > maxBytes) {
+    throw new DriveError(413, "file_too_large", `file exceeds ${maxBytes} bytes (${size} bytes)`, {
       size,
-      max_bytes: MAX_FILE_BYTES,
+      max_bytes: maxBytes,
     });
   }
   return { content: input, size };
+}
+
+/** Validate a 64-character hex SHA-256 digest (case-insensitive). */
+export function isValidSha256Hex(s: unknown): s is string {
+  return typeof s === "string" && /^[0-9a-fA-F]{64}$/.test(s);
+}
+
+/** Sanitize an HTTP Content-Type header value for safe storage and replay. */
+export function sanitizeContentType(raw: string | null | undefined, fallback = DEFAULT_BINARY_CONTENT_TYPE): string {
+  if (!raw) return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128) return fallback;
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return fallback;
+  }
+  if (!/^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+(\s*;.*)?$/.test(trimmed)) {
+    return fallback;
+  }
+  return trimmed;
+}
+
+/** Parse a positive integer env override, falling back to defaultVal when unset/invalid. */
+export function parseEnvBytes(raw: string | undefined, defaultVal: number, minVal = 0, maxVal = Number.MAX_SAFE_INTEGER): number {
+  if (!raw || !raw.trim()) return defaultVal;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return defaultVal;
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n < minVal || n > maxVal) return defaultVal;
+  return n;
 }
 
 /** Escape special characters for SQLite LIKE ... ESCAPE '\'. */

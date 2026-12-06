@@ -1,7 +1,17 @@
 import type { Env } from "./env.d.ts";
 import { authenticate, parseTokens, type Principal } from "./auth.ts";
-import { ClankerDriveDO, type DoResult } from "./drive-do.ts";
+import { ClankerDriveDO, type DoResult, type FileRecord } from "./drive-do.ts";
 import { BINARY_SHA256, DRIVE_VERSION, SKILL_MD } from "./bundle.ts";
+import {
+  DEFAULT_BINARY_CONTENT_TYPE,
+  DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_PRESSURE_BYTES,
+  DEFAULT_TEXT_CONTENT_TYPE,
+  EMPTY_SHA256,
+  isValidSha256Hex,
+  parseEnvBytes,
+  sanitizeContentType,
+} from "./paths.ts";
 
 export { ClankerDriveDO };
 
@@ -27,6 +37,124 @@ function getStub(env: Env): DurableObjectStub<ClankerDriveDO> {
 
 const MAX_FILE_JSON_BYTES = 3 * 1024 * 1024; // 3 MiB JSON envelope for <=2 MiB content
 const MAX_SMALL_JSON_BYTES = 64 * 1024; // 64 KiB for small control payloads (move, etc.)
+const DEFAULT_GC_GRACE_MS = 24 * 60 * 60 * 1000; // 24 hours
+const MAX_GC_LIST_PAGES = 20; // up to 10,000 blobs per nightly run
+
+function workerMaxFileBytes(env: Env): number {
+  return parseEnvBytes(env.CLANKER_DRIVE_MAX_FILE_BYTES, DEFAULT_MAX_FILE_BYTES, 1024, 500 * 1024 * 1024);
+}
+
+function workerSoftOffloadBytes(env: Env): number {
+  const pressure = parseEnvBytes(env.CLANKER_DRIVE_PRESSURE_BYTES, DEFAULT_PRESSURE_BYTES, 64 * 1024 * 1024);
+  return Math.floor(pressure * 0.87); // ~6.5 GB for 7.5 GB default
+}
+
+async function cancelBodyQuietly(request: Request): Promise<void> {
+  try {
+    if (request.body) await request.body.cancel();
+  } catch {
+    // ignore
+  }
+}
+
+async function handleSpillToR2(
+  env: Env,
+  stub: DurableObjectStub<ClankerDriveDO>,
+  res: DoResult<FileRecord & { unchanged?: boolean }>,
+  actor: string,
+): Promise<Response> {
+  if (res.ok || res.code !== "spill_to_r2" || !env.DRIVE_BUCKET || !res.details) {
+    return fromDo(res);
+  }
+  const d = res.details as {
+    path: string;
+    hash: string;
+    size: number;
+    content: string;
+    content_type: string;
+    base_seq?: number;
+    force?: boolean;
+  };
+  const blobKey = `blobs/${d.hash}`;
+  const bytes = new TextEncoder().encode(d.content);
+  const pre = await stub.preflightBlobPut({
+    path: d.path,
+    hash: d.hash,
+    size: d.size,
+    baseSeq: d.base_seq,
+    force: d.force,
+  });
+  if (!pre.ok) return fromDo(pre);
+  if (pre.data.status === "unchanged") {
+    return jsonResp({ ...pre.data.file, unchanged: true });
+  }
+  const leaseId = pre.data.lease_id;
+  let commitCalled = false;
+  try {
+    let dedupSkippedPut = false;
+    if (pre.data.blob_referenced) {
+      const head = await env.DRIVE_BUCKET.head(blobKey);
+      if (head && head.size === d.size) {
+        dedupSkippedPut = true;
+      }
+    }
+    if (!dedupSkippedPut) {
+      await env.DRIVE_BUCKET.put(blobKey, bytes, {
+        sha256: d.hash,
+        httpMetadata: { contentType: d.content_type },
+      });
+    }
+    commitCalled = true;
+    const committed = await stub.commitBlobFile({
+      path: d.path,
+      hash: d.hash,
+      size: d.size,
+      contentType: d.content_type,
+      blobKey,
+      baseSeq: d.base_seq,
+      force: d.force,
+      dedupSkippedPut,
+      leaseId,
+      actor,
+    });
+    return fromDo(committed);
+  } finally {
+    if (leaseId && !commitCalled) {
+      await stub.releaseBlobLease(blobKey, leaseId).catch(() => {});
+    }
+  }
+}
+
+async function streamRawFileResponse(env: Env, rec: FileRecord): Promise<Response> {
+  if (rec.storage === "r2") {
+    if (!env.DRIVE_BUCKET || !rec.blob_key) {
+      return errResp(503, "blob_storage_not_configured", "R2 blob storage (DRIVE_BUCKET) is not configured");
+    }
+    const obj = await env.DRIVE_BUCKET.get(rec.blob_key);
+    if (!obj) {
+      return errResp(404, "blob_not_found", `blob '${rec.blob_key}' not found in R2`);
+    }
+    const headers = baseHeaders({
+      "Content-Type": rec.content_type || obj.httpMetadata?.contentType || DEFAULT_BINARY_CONTENT_TYPE,
+      "Content-Length": String(obj.size),
+      "Content-Disposition": "attachment",
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+      "X-Clanker-Drive-SHA256": rec.hash,
+      "X-Clanker-Drive-Storage": "r2",
+    });
+    return new Response(obj.body, { status: 200, headers });
+  }
+  const bytes = new TextEncoder().encode(rec.content);
+  const headers = baseHeaders({
+    "Content-Type": rec.content_type || DEFAULT_TEXT_CONTENT_TYPE,
+    "Content-Length": String(bytes.byteLength),
+    "Content-Disposition": "attachment",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+    "X-Clanker-Drive-SHA256": rec.hash,
+    "X-Clanker-Drive-Storage": "inline",
+  });
+  return new Response(bytes, { status: 200, headers });
+}
 
 function baseHeaders(extra?: Record<string, string>, includeVersion = true): Headers {
   const h = new Headers(extra);
@@ -313,8 +441,14 @@ Write-Host "Next: run 'clanker-drive sync' or 'clanker-drive daemon install' to 
 `;
 }
 
-async function runMaintenanceAndBackup(env: Env): Promise<{
+async function runMaintenanceAndBackup(
+  env: Env,
+  opts?: { gcGraceMs?: number },
+): Promise<{
   pruned_versions: number;
+  offloaded_versions: number;
+  gc_blobs_scanned: number;
+  gc_blobs_deleted: number;
   backed_up: boolean;
   count?: number;
   latest_seq?: number;
@@ -322,19 +456,94 @@ async function runMaintenanceAndBackup(env: Env): Promise<{
 }> {
   const stub = getStub(env);
   const { pruned } = await stub.pruneVersions();
+
+  let offloadedVersions = 0;
+  let gcScanned = 0;
+  let gcDeleted = 0;
+
+  // 1. Offload old inline file_versions to R2 if DO SQLite is approaching pressure threshold.
+  if (env.DRIVE_BUCKET) {
+    const softThreshold = workerSoftOffloadBytes(env);
+    const offload = await stub.listOffloadableVersions({
+      minDbSizeBytes: softThreshold,
+      minBytes: 32 * 1024,
+      limit: 50,
+      maxBytes: 4 * 1024 * 1024,
+    });
+    if (offload.db_size_bytes >= softThreshold && offload.versions.length > 0) {
+      const enc = new TextEncoder();
+      for (const v of offload.versions) {
+        const blobKey = `blobs/${v.hash}`;
+        const lease = await stub.acquireBlobLease(blobKey);
+        if (!lease.ok || !lease.lease_id) continue;
+        try {
+          const existing = await env.DRIVE_BUCKET.head(blobKey);
+          if (!existing || existing.size !== v.size) {
+            await env.DRIVE_BUCKET.put(blobKey, enc.encode(v.content), {
+              sha256: v.hash,
+              httpMetadata: { contentType: v.content_type || DEFAULT_TEXT_CONTENT_TYPE },
+            });
+          }
+          await stub.markVersionOffloaded(v.seq, blobKey);
+          offloadedVersions++;
+        } finally {
+          await stub.releaseBlobLease(blobKey, lease.lease_id).catch(() => {});
+        }
+      }
+    }
+
+    // 2. Safe R2 blob GC (runs BEFORE optional BACKUP_BUCKET check).
+    const minGraceMs = env.CLANKER_DRIVE_ALLOW_SHORT_GC_GRACE === "1" ? 0 : 15 * 60 * 1000;
+    const graceMs = Math.max(minGraceMs, opts?.gcGraceMs ?? DEFAULT_GC_GRACE_MS);
+    const cutoffMs = Date.now() - graceMs;
+    let cursor: string | undefined;
+    for (let page = 0; page < MAX_GC_LIST_PAGES; page++) {
+      const listed = await env.DRIVE_BUCKET.list({ prefix: "blobs/", limit: 500, cursor });
+      gcScanned += listed.objects.length;
+      const oldKeys: string[] = [];
+      for (const obj of listed.objects) {
+        if (obj.uploaded.getTime() <= cutoffMs) {
+          oldKeys.push(obj.key);
+        }
+      }
+      if (oldKeys.length > 0) {
+        const { keys: toDelete } = await stub.beginBlobGc(oldKeys);
+        if (toDelete.length > 0) {
+          try {
+            await env.DRIVE_BUCKET.delete(toDelete);
+            gcDeleted += toDelete.length;
+          } finally {
+            await stub.finishBlobGc(toDelete);
+          }
+        }
+      }
+      if (!listed.truncated) break;
+      cursor = listed.cursor;
+    }
+  }
+
   if (!env.BACKUP_BUCKET) {
-    return { pruned_versions: pruned, backed_up: false };
+    return {
+      pruned_versions: pruned,
+      offloaded_versions: offloadedVersions,
+      gc_blobs_scanned: gcScanned,
+      gc_blobs_deleted: gcDeleted,
+      backed_up: false,
+    };
   }
   const dateKey = `backups/${new Date().toISOString().slice(0, 10)}.ndjson`;
   const latestKey = "backups/latest.ndjson";
-  const opts = { httpMetadata: { contentType: "application/x-ndjson; charset=utf-8" } };
+  const putOpts = { httpMetadata: { contentType: "application/x-ndjson; charset=utf-8" } };
 
   const first = await stub.exportNdjsonChunk({ maxBytes: 8 * 1024 * 1024 });
   if (!first.has_more) {
-    await env.BACKUP_BUCKET.put(dateKey, first.ndjson, opts);
-    await env.BACKUP_BUCKET.put(latestKey, first.ndjson, opts);
+    await env.BACKUP_BUCKET.put(dateKey, first.ndjson, putOpts);
+    await env.BACKUP_BUCKET.put(latestKey, first.ndjson, putOpts);
     return {
       pruned_versions: pruned,
+      offloaded_versions: offloadedVersions,
+      gc_blobs_scanned: gcScanned,
+      gc_blobs_deleted: gcDeleted,
       backed_up: true,
       count: first.count,
       latest_seq: first.latest_seq,
@@ -346,8 +555,8 @@ async function runMaintenanceAndBackup(env: Env): Promise<{
   // R2 requires every non-trailing part to have the EXACT same byte size (>= 5 MiB).
   const PART_SIZE = 5 * 1024 * 1024;
   const enc = new TextEncoder();
-  const upDate = await env.BACKUP_BUCKET.createMultipartUpload(dateKey, opts);
-  const upLatest = await env.BACKUP_BUCKET.createMultipartUpload(latestKey, opts);
+  const upDate = await env.BACKUP_BUCKET.createMultipartUpload(dateKey, putOpts);
+  const upLatest = await env.BACKUP_BUCKET.createMultipartUpload(latestKey, putOpts);
   const partsDate: R2UploadedPart[] = [];
   const partsLatest: R2UploadedPart[] = [];
   let totalCount = 0;
@@ -402,6 +611,9 @@ async function runMaintenanceAndBackup(env: Env): Promise<{
 
   return {
     pruned_versions: pruned,
+    offloaded_versions: offloadedVersions,
+    gc_blobs_scanned: gcScanned,
+    gc_blobs_deleted: gcDeleted,
     backed_up: true,
     count: totalCount,
     latest_seq: latestSeq,
@@ -519,7 +731,34 @@ export default {
 
     if (method === "GET" && pathname === "/v1/file") {
       const path = url.searchParams.get("path") ?? "";
-      return fromDo(await stub.getFile({ path }));
+      const raw = url.searchParams.get("raw") === "1" || url.searchParams.get("raw") === "true";
+      const res = await stub.getFile({ path });
+      if (!res.ok || !raw) return fromDo(res);
+      return streamRawFileResponse(env, res.data);
+    }
+
+    if (method === "GET" && pathname.startsWith("/v1/blob/")) {
+      if (!env.DRIVE_BUCKET) {
+        return errResp(503, "blob_storage_not_configured", "R2 blob storage (DRIVE_BUCKET) is not configured");
+      }
+      const rawHash = pathname.slice("/v1/blob/".length);
+      if (!isValidSha256Hex(rawHash)) {
+        return errResp(400, "invalid_hash", "blob hash must be a 64-character hex SHA-256");
+      }
+      const hash = rawHash.toLowerCase();
+      const obj = await env.DRIVE_BUCKET.get(`blobs/${hash}`);
+      if (!obj) {
+        return errResp(404, "blob_not_found", `blob '${hash}' not found`);
+      }
+      const headers = baseHeaders({
+        "Content-Type": obj.httpMetadata?.contentType || DEFAULT_BINARY_CONTENT_TYPE,
+        "Content-Length": String(obj.size),
+        "Content-Disposition": "attachment",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "X-Clanker-Drive-SHA256": hash,
+        "X-Clanker-Drive-Storage": "r2",
+      });
+      return new Response(obj.body, { status: 200, headers });
     }
 
     if (method === "GET" && pathname === "/v1/search") {
@@ -538,10 +777,203 @@ export default {
       if (!seq.ok) {
         return errResp(400, "invalid_param", "seq must be a non-negative integer");
       }
-      return fromDo(await stub.history({ path, seq: seq.value }));
+      const raw = url.searchParams.get("raw") === "1" || url.searchParams.get("raw") === "true";
+      const res = await stub.history({ path, seq: seq.value });
+      if (!res.ok || !raw || !res.data.version) return fromDo(res);
+      if (res.data.version.deleted) {
+        return errResp(410, "version_deleted", `version seq=${seq.value} for '${path}' is a delete tombstone`);
+      }
+      return streamRawFileResponse(env, res.data.version);
     }
 
     // Write endpoints
+    if (method === "PUT" && pathname === "/v1/file/raw") {
+      const denied = requireWrite(principal);
+      if (denied) {
+        await cancelBodyQuietly(request);
+        return denied;
+      }
+      if (!env.DRIVE_BUCKET) {
+        await cancelBodyQuietly(request);
+        return errResp(501, "blob_storage_not_configured", "R2 blob storage (DRIVE_BUCKET) is not configured");
+      }
+      const path = url.searchParams.get("path") ?? "";
+      const baseSeq = parseNonNegSafeInt(url.searchParams.get("base_seq"));
+      if (!baseSeq.ok) {
+        await cancelBodyQuietly(request);
+        return errResp(400, "invalid_base_seq", "base_seq must be a non-negative integer");
+      }
+      const force = url.searchParams.get("force") === "1" || url.searchParams.get("force") === "true";
+
+      const rawSha = request.headers.get("X-Clanker-Drive-SHA256");
+      if (!isValidSha256Hex(rawSha)) {
+        await cancelBodyQuietly(request);
+        return errResp(400, "invalid_hash", "X-Clanker-Drive-SHA256 header must be a 64-character hex SHA-256");
+      }
+      const expectedSha = rawSha.toLowerCase();
+
+      const clHeader = request.headers.get("Content-Length");
+      if (clHeader === null || !/^\d+$/.test(clHeader.trim())) {
+        await cancelBodyQuietly(request);
+        return errResp(411, "length_required", "Content-Length header is required for raw uploads");
+      }
+      const contentLength = Number(clHeader.trim());
+      const maxBytes = workerMaxFileBytes(env);
+      if (!Number.isSafeInteger(contentLength) || contentLength < 0 || contentLength > maxBytes) {
+        await cancelBodyQuietly(request);
+        return errResp(413, "file_too_large", `file exceeds ${maxBytes} bytes (${contentLength} bytes)`, {
+          size: contentLength,
+          max_bytes: maxBytes,
+        });
+      }
+      const contentType = sanitizeContentType(request.headers.get("Content-Type"), DEFAULT_BINARY_CONTENT_TYPE);
+
+      const pre = await stub.preflightBlobPut({
+        path,
+        hash: expectedSha,
+        size: contentLength,
+        baseSeq: baseSeq.value,
+        force,
+      });
+      if (!pre.ok) {
+        await cancelBodyQuietly(request);
+        return fromDo(pre);
+      }
+      if (pre.data.status === "unchanged") {
+        await cancelBodyQuietly(request);
+        return jsonResp({ ...pre.data.file, unchanged: true });
+      }
+
+      const blobKey = pre.data.blob_key;
+      const leaseId = pre.data.lease_id;
+      let commitCalled = false;
+      try {
+        let dedupSkippedPut = false;
+        if (pre.data.blob_referenced) {
+          const head = await env.DRIVE_BUCKET.head(blobKey);
+          if (head && head.size === contentLength) {
+            dedupSkippedPut = true;
+            await cancelBodyQuietly(request);
+          }
+        }
+
+        if (!dedupSkippedPut) {
+          if (contentLength === 0) {
+            await cancelBodyQuietly(request);
+            if (expectedSha !== EMPTY_SHA256) {
+              return errResp(400, "hash_mismatch", "SHA-256 does not match empty content");
+            }
+            await env.DRIVE_BUCKET.put(blobKey, new Uint8Array(0), {
+              sha256: expectedSha,
+              httpMetadata: { contentType },
+            });
+          } else {
+            if (!request.body) {
+              return errResp(400, "incomplete_body", "request body is empty despite non-zero Content-Length");
+            }
+            const fls = new FixedLengthStream(contentLength);
+            const pipePromise = request.body.pipeTo(fls.writable);
+            const putPromise = env.DRIVE_BUCKET.put(blobKey, fls.readable, {
+              sha256: expectedSha,
+              httpMetadata: { contentType },
+            });
+            const [pipeRes, putRes] = await Promise.allSettled([pipePromise, putPromise]);
+            if (putRes.status === "rejected" || pipeRes.status === "rejected") {
+              const putErr = putRes.status === "rejected" ? putRes.reason : null;
+              const pipeErr = pipeRes.status === "rejected" ? pipeRes.reason : null;
+              const putMsg = putErr instanceof Error ? putErr.message : putErr ? String(putErr) : "";
+              const pipeMsg = pipeErr instanceof Error ? pipeErr.message : pipeErr ? String(pipeErr) : "";
+              if (/checksum|sha256|sha-256|digest|10037/i.test(putMsg) || /checksum|sha256|sha-256|digest|10037/i.test(pipeMsg)) {
+                return errResp(400, "hash_mismatch", `uploaded bytes did not match X-Clanker-Drive-SHA256 (${putMsg || pipeMsg})`);
+              }
+              if (
+                pipeErr instanceof TypeError ||
+                putErr instanceof TypeError ||
+                /fixed.?length|length|truncat|incomplete/i.test(pipeMsg) ||
+                /fixed.?length|length|truncat|incomplete/i.test(putMsg)
+              ) {
+                return errResp(400, "incomplete_body", `request body length did not match Content-Length (${pipeMsg || putMsg})`);
+              }
+              return errResp(500, "r2_put_failed", `failed to store blob in R2: ${putMsg || pipeMsg}`);
+            }
+          }
+        }
+
+        commitCalled = true;
+        const committed = await stub.commitBlobFile({
+          path: pre.data.path,
+          hash: expectedSha,
+          size: contentLength,
+          contentType,
+          blobKey,
+          baseSeq: baseSeq.value,
+          force,
+          dedupSkippedPut,
+          leaseId,
+          actor: principal.label,
+        });
+        return fromDo(committed);
+      } finally {
+        if (leaseId && !commitCalled) {
+          await stub.releaseBlobLease(blobKey, leaseId).catch(() => {});
+        }
+      }
+    }
+
+    if (method === "POST" && pathname === "/v1/file/commit") {
+      const denied = requireWrite(principal);
+      if (denied) return denied;
+      if (!env.DRIVE_BUCKET) {
+        return errResp(501, "blob_storage_not_configured", "R2 blob storage (DRIVE_BUCKET) is not configured");
+      }
+      const body = await readJsonBody(request, MAX_SMALL_JSON_BYTES);
+      if (body instanceof Response) return body;
+      const baseSeq = parseNonNegSafeInt(body.base_seq);
+      const size = parseNonNegSafeInt(body.size);
+      if (!baseSeq.ok || !size.ok || size.value === undefined) {
+        return errResp(400, "invalid_param", "size and base_seq must be non-negative integers");
+      }
+      if (!isValidSha256Hex(body.hash)) {
+        return errResp(400, "invalid_hash", "hash must be a 64-character hex SHA-256");
+      }
+      const hash = body.hash.toLowerCase();
+      const contentType = sanitizeContentType(
+        typeof body.content_type === "string" ? body.content_type : undefined,
+        DEFAULT_BINARY_CONTENT_TYPE,
+      );
+      const pre = await stub.preflightBlobPut({
+        path: body.path as string,
+        hash,
+        size: size.value,
+        baseSeq: baseSeq.value,
+        force: body.force === true,
+        registerInFlight: false,
+      });
+      if (!pre.ok) return fromDo(pre);
+      if (pre.data.status === "unchanged") {
+        return jsonResp({ ...pre.data.file, unchanged: true });
+      }
+      if (!pre.data.blob_referenced) {
+        return errResp(404, "blob_missing", "blob is not referenced; upload bytes via PUT /v1/file/raw");
+      }
+      const head = await env.DRIVE_BUCKET.head(pre.data.blob_key);
+      if (!head || head.size !== size.value) {
+        return errResp(404, "blob_missing", "blob not found in R2; upload bytes via PUT /v1/file/raw");
+      }
+      const committed = await stub.commitBlobFile({
+        path: pre.data.path,
+        hash,
+        size: size.value,
+        contentType,
+        blobKey: pre.data.blob_key,
+        baseSeq: baseSeq.value,
+        force: body.force === true,
+        dedupSkippedPut: true,
+        actor: principal.label,
+      });
+      return fromDo(committed);
+    }
+
     if (method === "PUT" && pathname === "/v1/file") {
       const denied = requireWrite(principal);
       if (denied) return denied;
@@ -551,15 +983,15 @@ export default {
       if (!baseSeq.ok) {
         return errResp(400, "invalid_base_seq", "base_seq must be a non-negative integer");
       }
-      return fromDo(
-        await stub.putFile({
-          path: body.path as string,
-          content: body.content as string,
-          baseSeq: baseSeq.value,
-          force: body.force === true,
-          actor: principal.label,
-        }),
-      );
+      const res = await stub.putFile({
+        path: body.path as string,
+        content: body.content as string,
+        contentType: typeof body.content_type === "string" ? body.content_type : undefined,
+        baseSeq: baseSeq.value,
+        force: body.force === true,
+        actor: principal.label,
+      });
+      return handleSpillToR2(env, stub, res, principal.label);
     }
 
     if (method === "PATCH" && pathname === "/v1/file") {
@@ -571,15 +1003,43 @@ export default {
       if (!baseSeq.ok) {
         return errResp(400, "invalid_base_seq", "base_seq must be a non-negative integer");
       }
-      return fromDo(
-        await stub.patchFile({
-          path: body.path as string,
-          oldStr: body.old_str as string,
-          newStr: body.new_str as string,
-          baseSeq: baseSeq.value,
-          actor: principal.label,
-        }),
-      );
+      const res = await stub.patchFile({
+        path: body.path as string,
+        oldStr: body.old_str as string,
+        newStr: body.new_str as string,
+        baseSeq: baseSeq.value,
+        actor: principal.label,
+      });
+      return handleSpillToR2(env, stub, res, principal.label);
+    }
+
+    if (method === "POST" && pathname === "/v1/restore") {
+      const denied = requireWrite(principal);
+      if (denied) return denied;
+      const body = await readJsonBody(request, MAX_SMALL_JSON_BYTES);
+      if (body instanceof Response) return body;
+      const seq = parseNonNegSafeInt(body.seq);
+      if (!seq.ok || !seq.value) {
+        return errResp(400, "invalid_param", "seq must be a positive integer");
+      }
+      const path = body.path as string;
+      const hist = await stub.history({ path, seq: seq.value });
+      if (!hist.ok) return fromDo(hist);
+      const ver = hist.data.version;
+      if (!ver) return errResp(404, "not_found", `version seq=${seq.value} not found`);
+      if (ver.deleted) {
+        return errResp(400, "version_deleted", `seq ${seq.value} is a delete tombstone; pick an earlier non-deleted seq`);
+      }
+      if (ver.storage === "r2") {
+        if (!env.DRIVE_BUCKET || !ver.blob_key) {
+          return errResp(503, "blob_storage_not_configured", "R2 blob storage (DRIVE_BUCKET) is not configured");
+        }
+        const head = await env.DRIVE_BUCKET.head(ver.blob_key);
+        if (!head) {
+          return errResp(410, "blob_gone", `historical blob '${ver.blob_key}' is no longer present in R2`);
+        }
+      }
+      return fromDo(await stub.restoreFile({ path, seq: seq.value, actor: principal.label }));
     }
 
     if (method === "DELETE" && pathname === "/v1/file") {
@@ -617,7 +1077,11 @@ export default {
     if (method === "POST" && pathname === "/v1/backup") {
       const denied = requireWrite(principal);
       if (denied) return denied;
-      const res = await runMaintenanceAndBackup(env);
+      const gcGrace = parseNonNegSafeInt(url.searchParams.get("gc_grace_ms"));
+      if (!gcGrace.ok) {
+        return errResp(400, "invalid_param", "gc_grace_ms must be a non-negative integer");
+      }
+      const res = await runMaintenanceAndBackup(env, { gcGraceMs: gcGrace.value });
       return jsonResp(res, 200);
     }
 

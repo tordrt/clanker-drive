@@ -3,11 +3,15 @@ import test from "node:test";
 import { authenticate, parseTokens, validTokenHashes } from "../../worker/src/auth.ts";
 import {
   DriveError,
+  EMPTY_SHA256,
   buildFtsQuery,
   escapeLike,
+  isValidSha256Hex,
   normalizePath,
   normalizePrefix,
   parentPrefixes,
+  parseEnvBytes,
+  sanitizeContentType,
   validateContent,
 } from "../../worker/src/paths.ts";
 
@@ -73,10 +77,30 @@ test("normalizePath enforces NFC, POSIX slashes, and blocks traversal/reserved n
   assert.equal(normalizePrefix("/projects/"), "projects/");
 });
 
-test("validateContent checks UTF-8 size limit", () => {
+test("validateContent checks UTF-8 size limit and dynamic cap", () => {
   const ok = validateContent("hello world");
   assert.equal(ok.size, 11);
   assert.throws(() => validateContent("a".repeat(2 * 1024 * 1024 + 1)), (e) => e instanceof DriveError && e.status === 413);
+  assert.throws(() => validateContent("12345", 4), (e) => e instanceof DriveError && e.status === 413);
+});
+
+test("isValidSha256Hex, sanitizeContentType, and parseEnvBytes validate inputs safely", () => {
+  assert.equal(isValidSha256Hex(EMPTY_SHA256), true);
+  assert.equal(isValidSha256Hex(EMPTY_SHA256.toUpperCase()), true);
+  assert.equal(isValidSha256Hex("abc"), false);
+  assert.equal(isValidSha256Hex("z".repeat(64)), false);
+
+  assert.equal(sanitizeContentType("image/png"), "image/png");
+  assert.equal(sanitizeContentType("text/markdown; charset=utf-8"), "text/markdown; charset=utf-8");
+  assert.equal(sanitizeContentType("image/png\r\nX-Injected: 1"), "application/octet-stream");
+  assert.equal(sanitizeContentType("not a mime"), "application/octet-stream");
+  assert.equal(sanitizeContentType(""), "application/octet-stream");
+
+  assert.equal(parseEnvBytes(undefined, 123), 123);
+  assert.equal(parseEnvBytes("4096", 123), 4096);
+  assert.equal(parseEnvBytes("-5", 123), 123);
+  assert.equal(parseEnvBytes("abc", 123), 123);
+  assert.equal(parseEnvBytes("10", 123, 100), 123);
 });
 
 test("buildFtsQuery safely quotes operators & special chars; escapeLike escapes wildcards", () => {

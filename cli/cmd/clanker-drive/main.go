@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -15,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"clanker-drive/internal/client"
 	"clanker-drive/internal/config"
@@ -34,7 +37,7 @@ func localVersionInt() int64 {
 }
 
 func usage() {
-	fmt.Fprint(os.Stderr, `clanker-drive — live-synced Markdown drive for AI agents
+	fmt.Fprint(os.Stderr, `clanker-drive — live-synced drive for AI agents (text + arbitrary files)
 
 Sync & daemon:
   clanker-drive init [--url URL] [--token TOKEN] [--dir ~/clanker-drive] [--device NAME]
@@ -44,14 +47,14 @@ Sync & daemon:
   clanker-drive status                               Daemon state, conflicts, skipped files, server health
 
 Files (stateless CLI — works without daemon):
-  clanker-drive ls [prefix]                          List live files
-  clanker-drive read <path>                          Print file content
-  clanker-drive write <path> [--file F] [--force]    Write from stdin or file
-  clanker-drive patch <path> --old A --new B         Targeted string replace
+  clanker-drive ls [prefix] [-l|--long]              List live files
+  clanker-drive read <path> [-o|--out F]             Print text or download file
+  clanker-drive write <path> [--file F] [--force]    Write from stdin or local file
+  clanker-drive patch <path> --old A --new B         Targeted string replace (inline text)
   clanker-drive rm <path> [--force]                  Delete file (recoverable via history)
   clanker-drive mv <from> <to>                       Rename / move file
   clanker-drive search <query> [--prefix P] [--limit N]
-  clanker-drive history <path> [--seq N]             List versions or read snapshot at seq
+  clanker-drive history <path> [--seq N] [-o|--out F] List versions or read snapshot at seq
   clanker-drive restore <path> --seq N               Restore a historical version (or undelete)
 
 Meta:
@@ -60,6 +63,75 @@ Meta:
 
 Add --json to any command for JSON output.
 `)
+}
+
+func humanBytes(n int64) string {
+	switch {
+	case n >= 1024*1024*1024:
+		return fmt.Sprintf("%.1f GiB", float64(n)/(1024*1024*1024))
+	case n >= 1024*1024:
+		return fmt.Sprintf("%.1f MiB", float64(n)/(1024*1024))
+	case n >= 1024:
+		return fmt.Sprintf("%.1f KiB", float64(n)/1024)
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
+func isStdoutTTY() bool {
+	info, err := os.Stdout.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
+}
+
+func isLikelyTextContentType(ct string) bool {
+	base := strings.ToLower(strings.TrimSpace(strings.Split(ct, ";")[0]))
+	if base == "" || strings.HasPrefix(base, "text/") {
+		return true
+	}
+	return base == "application/json" ||
+		base == "application/xml" ||
+		base == "application/javascript" ||
+		strings.HasSuffix(base, "+json") ||
+		strings.HasSuffix(base, "+xml")
+}
+
+func writeStreamToFileAtomic(outPath string, fn func(w io.Writer) error) error {
+	dir := filepath.Dir(outPath)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	tmp, err := os.CreateTemp(dir, ".cd-out-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := fn(tmp); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, outPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // splitArgs separates recognized flags (including --json) from positional arguments.
@@ -482,9 +554,15 @@ func cmdStatus(ctx context.Context, cfg config.Config, jsonOut bool) {
 		fmt.Printf("daemon: stopped (service installed: %v)\n", daemon.ServiceInstalled())
 	}
 	if serverHealth != nil {
-		fmt.Printf("server: ok | %d live files, seq %d, %d bytes, %d versions, %d ws clients\n",
-			serverHealth.LiveFiles, serverHealth.LatestSeq, serverHealth.TotalBytes,
-			serverHealth.VersionsCount, serverHealth.ConnectedClients)
+		blobInfo := "blobs: disabled (UTF-8 <= 2 MiB)"
+		if serverHealth.BlobStorage {
+			blobInfo = fmt.Sprintf("blobs: enabled (max %s)", humanBytes(serverHealth.MaxFileBytes))
+		}
+		fmt.Printf("server: ok | %d live files (%d inline, %d r2), seq %d, %s, %d versions, %d ws clients | %s | DO SQLite: %s\n",
+			serverHealth.LiveFiles, serverHealth.InlineFiles, serverHealth.R2Files,
+			serverHealth.LatestSeq, humanBytes(serverHealth.TotalBytes),
+			serverHealth.VersionsCount, serverHealth.ConnectedClients,
+			blobInfo, humanBytes(serverHealth.DBSizeBytes))
 	} else if serverErr != "" {
 		fmt.Printf("server: unreachable (%s)\n", serverErr)
 	}
@@ -503,8 +581,14 @@ func cmdStatus(ctx context.Context, cfg config.Config, jsonOut bool) {
 }
 
 func cmdLS(ctx context.Context, api *client.Client, args []string, globalJSON bool) {
-	_, posArgs, subJSON := splitArgs(args, nil, nil, false)
+	flagArgs, posArgs, subJSON := splitArgs(args, nil, map[string]bool{"l": true, "long": true}, false)
 	jsonOut := globalJSON || subJSON
+	fs := flag.NewFlagSet("ls", flag.ExitOnError)
+	longShort := fs.Bool("l", false, "Long listing with size and type")
+	longFlag := fs.Bool("long", false, "Long listing with size and type")
+	_ = fs.Parse(flagArgs)
+	longMode := *longShort || *longFlag
+
 	prefix := ""
 	if len(posArgs) > 0 {
 		prefix = posArgs[0]
@@ -518,18 +602,46 @@ func cmdLS(ctx context.Context, api *client.Client, args []string, globalJSON bo
 		return
 	}
 	for _, f := range resp.Files {
-		fmt.Println(f.Path)
+		if longMode {
+			ct := f.ContentType
+			if ct == "" {
+				ct = "text/plain"
+			}
+			ctShort := strings.Split(ct, ";")[0]
+			storage := f.Storage
+			if storage == "" {
+				storage = "inline"
+			}
+			fmt.Printf("seq %-6d %-6s %9s  %-24s  %s  %s\n", f.Seq, storage, humanBytes(f.Size), ctShort, f.UpdatedAt, f.Path)
+		} else {
+			fmt.Println(f.Path)
+		}
 	}
 }
 
 func cmdRead(ctx context.Context, api *client.Client, args []string, globalJSON bool) {
-	_, posArgs, subJSON := splitArgs(args, nil, nil, false)
+	flagArgs, posArgs, subJSON := splitArgs(args, map[string]bool{"o": true, "out": true}, nil, false)
 	jsonOut := globalJSON || subJSON
-	if len(posArgs) < 1 {
-		fmt.Fprintln(os.Stderr, "usage: clanker-drive read <path>")
+	fs := flag.NewFlagSet("read", flag.ExitOnError)
+	outShort := fs.String("o", "", "Write file bytes to local path")
+	outFlag := fs.String("out", "", "Write file bytes to local path")
+	_ = fs.Parse(flagArgs)
+	outPath := *outFlag
+	if outPath == "" {
+		outPath = *outShort
+	}
+
+	var path string
+	if len(posArgs) > 0 {
+		path = posArgs[0]
+	} else if fs.NArg() > 0 {
+		path = fs.Arg(0)
+	}
+	if path == "" {
+		fmt.Fprintln(os.Stderr, "usage: clanker-drive read <path> [-o|--out FILE]")
 		os.Exit(2)
 	}
-	rec, err := api.GetFile(ctx, posArgs[0])
+	rec, err := api.GetFile(ctx, path)
 	if err != nil {
 		die(err)
 	}
@@ -537,36 +649,241 @@ func cmdRead(ctx context.Context, api *client.Client, args []string, globalJSON 
 		printJSON(rec)
 		return
 	}
-	fmt.Print(rec.Content)
-	if len(rec.Content) > 0 && !strings.HasSuffix(rec.Content, "\n") {
+	if outPath != "" {
+		if err := writeRecordToFile(ctx, api, rec, nil, outPath); err != nil {
+			die(err)
+		}
+		fmt.Fprintf(os.Stderr, "Wrote %s (%s) to %s\n", rec.Path, humanBytes(rec.Size), outPath)
+		return
+	}
+	if !rec.IsR2() {
+		fmt.Print(rec.Content)
+		if len(rec.Content) > 0 && !strings.HasSuffix(rec.Content, "\n") && isStdoutTTY() {
+			fmt.Println()
+		}
+		return
+	}
+	if !isLikelyTextContentType(rec.ContentType) && isStdoutTTY() {
+		die(fmt.Errorf("binary file (%s, %s); pass --out <file> or redirect stdout", rec.ContentType, humanBytes(rec.Size)))
+	}
+	n, actualHash, err := api.DownloadBlob(ctx, rec.Hash, os.Stdout, kbsync.MaxDownloadBytes)
+	if err != nil {
+		die(err)
+	}
+	if !strings.EqualFold(rec.Hash, actualHash) {
+		die(fmt.Errorf("sha256 mismatch while reading %q (got %s, expected %s)", rec.Path, actualHash, rec.Hash))
+	}
+	if n > 0 && isLikelyTextContentType(rec.ContentType) && isStdoutTTY() {
 		fmt.Println()
 	}
 }
 
-func readLimitedFileOrStdin(filePath string, maxBytes int64) ([]byte, error) {
+func writeRecordToFile(ctx context.Context, api *client.Client, rec client.FileRecord, _ *int64, outPath string) error {
+	if !rec.IsR2() {
+		if rec.Hash != "" {
+			sum := sha256.Sum256([]byte(rec.Content))
+			actual := hex.EncodeToString(sum[:])
+			if !strings.EqualFold(rec.Hash, actual) {
+				return fmt.Errorf("sha256 mismatch for inline file %q (expected %s, got %s)", rec.Path, rec.Hash, actual)
+			}
+		}
+		return writeStreamToFileAtomic(outPath, func(w io.Writer) error {
+			_, err := w.Write([]byte(rec.Content))
+			return err
+		})
+	}
+	return writeStreamToFileAtomic(outPath, func(w io.Writer) error {
+		n, actualHash, err := api.DownloadBlob(ctx, rec.Hash, w, kbsync.MaxDownloadBytes)
+		if err != nil {
+			return err
+		}
+		if !strings.EqualFold(rec.Hash, actualHash) {
+			return fmt.Errorf("sha256 mismatch (expected %s, got %s)", rec.Hash, actualHash)
+		}
+		if rec.Size >= 0 && n != rec.Size {
+			return fmt.Errorf("size mismatch (expected %d, got %d)", rec.Size, n)
+		}
+		return nil
+	})
+}
+
+type writeInput struct {
+	inlineBytes []byte // non-nil only if <= InlineMaxBytes && valid UTF-8
+	spoolPath   string // temp file to remove if created
+	filePath    string // regular file path to stream from (either --file or spoolPath)
+	size        int64
+	hash        string
+	isUTF8      bool
+	contentType string
+}
+
+func (w *writeInput) cleanup() {
+	if w.spoolPath != "" {
+		_ = os.Remove(w.spoolPath)
+		w.spoolPath = ""
+	}
+}
+
+func prepareWriteInput(remotePath, localFile, explicitCT string) (*writeInput, error) {
+	// If localFile is a regular file, hash it directly from disk in O(1) RAM.
+	if localFile != "" {
+		info, err := os.Stat(localFile)
+		if err != nil {
+			return nil, err
+		}
+		if info.Mode().IsRegular() {
+			if info.Size() > kbsync.MaxFileBytes {
+				return nil, fmt.Errorf("input exceeds maximum file size (%d bytes)", kbsync.MaxFileBytes)
+			}
+			f, err := os.Open(localFile)
+			if err != nil {
+				return nil, err
+			}
+			defer f.Close()
+			h := sha256.New()
+			chunk := make([]byte, 32*1024)
+			inlineBuf := []byte{}
+			keepInline := true
+			sniff := make([]byte, 0, 512)
+			var total int64
+			for {
+				n, rErr := f.Read(chunk)
+				if n > 0 {
+					part := chunk[:n]
+					total += int64(n)
+					if total > kbsync.MaxFileBytes {
+						return nil, fmt.Errorf("input exceeds maximum file size (%d bytes)", kbsync.MaxFileBytes)
+					}
+					_, _ = h.Write(part)
+					if len(sniff) < 512 {
+						need := min(512-len(sniff), len(part))
+						sniff = append(sniff, part[:need]...)
+					}
+					if keepInline {
+						if total <= kbsync.InlineMaxBytes {
+							inlineBuf = append(inlineBuf, part...)
+						} else {
+							inlineBuf = nil
+							keepInline = false
+						}
+					}
+				}
+				if rErr == io.EOF {
+					break
+				}
+				if rErr != nil {
+					return nil, rErr
+				}
+			}
+			isUTF8 := keepInline && utf8.Valid(inlineBuf)
+			if !isUTF8 {
+				inlineBuf = nil
+			}
+			ct := explicitCT
+			if ct == "" {
+				ct = kbsync.DetectContentType(remotePath, sniff, isUTF8)
+			}
+			return &writeInput{
+				inlineBytes: inlineBuf,
+				filePath:    localFile,
+				size:        total,
+				hash:        hex.EncodeToString(h.Sum(nil)),
+				isUTF8:      isUTF8,
+				contentType: ct,
+			}, nil
+		}
+	}
+
+	// Reading from stdin or non-regular file (FIFO / process substitution):
+	// buffer up to InlineMaxBytes+1; if small UTF-8, keep in RAM; otherwise spool to temp file.
 	var r io.Reader = os.Stdin
-	if filePath != "" {
-		f, err := os.Open(filePath)
+	if localFile != "" {
+		f, err := os.Open(localFile)
 		if err != nil {
 			return nil, err
 		}
 		defer f.Close()
 		r = f
 	}
-	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	head, err := io.ReadAll(io.LimitReader(r, kbsync.InlineMaxBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(raw)) > maxBytes {
-		return nil, fmt.Errorf("input exceeds maximum file size (%d bytes)", maxBytes)
+	if int64(len(head)) <= kbsync.InlineMaxBytes && utf8.Valid(head) {
+		ct := explicitCT
+		if ct == "" {
+			sniff := head
+			if len(sniff) > 512 {
+				sniff = sniff[:512]
+			}
+			ct = kbsync.DetectContentType(remotePath, sniff, true)
+		}
+		return &writeInput{
+			inlineBytes: head,
+			size:        int64(len(head)),
+			hash:        kbsync.SHA256Hex(head),
+			isUTF8:      true,
+			contentType: ct,
+		}, nil
 	}
-	return raw, nil
+
+	// Spool to temp file capped at MaxFileBytes+1.
+	tmp, err := os.CreateTemp("", "clanker-drive-stdin-*")
+	if err != nil {
+		return nil, err
+	}
+	spoolPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = tmp.Close()
+			_ = os.Remove(spoolPath)
+		}
+	}()
+	h := sha256.New()
+	if _, err := tmp.Write(head); err != nil {
+		return nil, err
+	}
+	_, _ = h.Write(head)
+	total := int64(len(head))
+	remLimit := int64(kbsync.MaxFileBytes) - total + 1
+	if remLimit > 0 {
+		buf := make([]byte, 32*1024)
+		n, copyErr := io.CopyBuffer(io.MultiWriter(tmp, h), io.LimitReader(r, remLimit), buf)
+		if copyErr != nil {
+			return nil, copyErr
+		}
+		total += n
+	}
+	if total > kbsync.MaxFileBytes {
+		return nil, fmt.Errorf("input exceeds maximum file size (%d bytes)", kbsync.MaxFileBytes)
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, err
+	}
+	cleanupTmp = false
+	sniff := head
+	if len(sniff) > 512 {
+		sniff = sniff[:512]
+	}
+	ct := explicitCT
+	if ct == "" {
+		ct = kbsync.DetectContentType(remotePath, sniff, false)
+	}
+	return &writeInput{
+		spoolPath:   spoolPath,
+		filePath:    spoolPath,
+		size:        total,
+		hash:        hex.EncodeToString(h.Sum(nil)),
+		isUTF8:      false,
+		contentType: ct,
+	}, nil
 }
 
 func cmdWrite(ctx context.Context, api *client.Client, args []string, globalJSON bool) {
 	flagArgs, posArgs, subJSON := splitArgs(
 		args,
-		map[string]bool{"file": true, "base-seq": true},
+		map[string]bool{"file": true, "base-seq": true, "content-type": true},
 		map[string]bool{"force": true},
 		false,
 	)
@@ -575,6 +892,7 @@ func cmdWrite(ctx context.Context, api *client.Client, args []string, globalJSON
 	fileFlag := fs.String("file", "", "Read content from local file instead of stdin")
 	forceFlag := fs.Bool("force", false, "Overwrite without version check")
 	baseSeqFlag := fs.Int64("base-seq", -1, "Expected base seq for optimistic locking")
+	ctFlag := fs.String("content-type", "", "Optional MIME Content-Type override")
 	_ = fs.Parse(flagArgs)
 
 	var path string
@@ -584,13 +902,17 @@ func cmdWrite(ctx context.Context, api *client.Client, args []string, globalJSON
 		path = fs.Arg(0)
 	}
 	if path == "" {
-		fmt.Fprintln(os.Stderr, "usage: clanker-drive write <path> [--file F] [--force] [--base-seq N]")
+		fmt.Fprintln(os.Stderr, "usage: clanker-drive write <path> [--file F] [--force] [--base-seq N] [--content-type MIME]")
 		os.Exit(2)
 	}
 
-	raw, err := readLimitedFileOrStdin(*fileFlag, kbsync.MaxFileBytes)
+	in, err := prepareWriteInput(path, *fileFlag, *ctFlag)
 	if err != nil {
 		die(err)
+	}
+	fail := func(e error) {
+		in.cleanup()
+		die(e)
 	}
 
 	var baseSeq *int64
@@ -598,7 +920,27 @@ func cmdWrite(ctx context.Context, api *client.Client, args []string, globalJSON
 		v := *baseSeqFlag
 		baseSeq = &v
 	}
-	rec, err := api.PutFile(ctx, path, string(raw), baseSeq, *forceFlag)
+
+	var rec client.FileRecord
+	if in.isUTF8 && in.inlineBytes != nil {
+		rec, err = api.PutFileWithType(ctx, path, string(in.inlineBytes), in.contentType, baseSeq, *forceFlag)
+	} else {
+		f, openErr := os.Open(in.filePath)
+		if openErr != nil {
+			fail(openErr)
+		}
+		rec, err = api.PutFileRaw(ctx, path, io.LimitReader(f, in.size), in.size, in.hash, in.contentType, baseSeq, *forceFlag)
+		_ = f.Close()
+
+		// Graceful zero-R2 fallback for 256 KiB..2 MiB valid UTF-8 text.
+		var apiErr *client.APIError
+		if err != nil && errors.As(err, &apiErr) && apiErr.Status == 501 && apiErr.Code == "blob_storage_not_configured" && in.size <= kbsync.LegacyInlineMaxBytes {
+			if raw, rErr := os.ReadFile(in.filePath); rErr == nil && utf8.Valid(raw) {
+				rec, err = api.PutFileWithType(ctx, path, string(raw), in.contentType, baseSeq, *forceFlag)
+			}
+		}
+	}
+	in.cleanup()
 	if err != nil {
 		die(err)
 	}
@@ -606,7 +948,7 @@ func cmdWrite(ctx context.Context, api *client.Client, args []string, globalJSON
 		printJSON(rec)
 		return
 	}
-	fmt.Printf("Wrote %s (seq %d, %d bytes)\n", rec.Path, rec.Seq, rec.Size)
+	fmt.Printf("Wrote %s (seq %d, %s)\n", rec.Path, rec.Seq, humanBytes(rec.Size))
 }
 
 func cmdPatch(ctx context.Context, api *client.Client, args []string, globalJSON bool) {
@@ -728,16 +1070,30 @@ func cmdSearch(ctx context.Context, api *client.Client, args []string, globalJSO
 		return
 	}
 	for _, h := range resp.Hits {
-		fmt.Printf("%s\n  %s\n", h.Path, h.Snippet)
+		snippet := h.Snippet
+		if snippet == "" && h.Storage == "r2" {
+			ct := strings.Split(h.ContentType, ";")[0]
+			if ct == "" {
+				ct = "application/octet-stream"
+			}
+			snippet = fmt.Sprintf("[%s, %s]", ct, humanBytes(h.Size))
+		}
+		fmt.Printf("%s\n  %s\n", h.Path, snippet)
 	}
 }
 
 func cmdHistory(ctx context.Context, api *client.Client, args []string, globalJSON bool) {
-	flagArgs, posArgs, subJSON := splitArgs(args, map[string]bool{"seq": true}, nil, false)
+	flagArgs, posArgs, subJSON := splitArgs(args, map[string]bool{"seq": true, "o": true, "out": true}, nil, false)
 	jsonOut := globalJSON || subJSON
 	fs := flag.NewFlagSet("history", flag.ExitOnError)
 	seqFlag := fs.Int64("seq", -1, "Read specific version seq")
+	outShort := fs.String("o", "", "Write snapshot bytes to local file")
+	outFlag := fs.String("out", "", "Write snapshot bytes to local file")
 	_ = fs.Parse(flagArgs)
+	outPath := *outFlag
+	if outPath == "" {
+		outPath = *outShort
+	}
 
 	var path string
 	if len(posArgs) > 0 {
@@ -746,7 +1102,7 @@ func cmdHistory(ctx context.Context, api *client.Client, args []string, globalJS
 		path = fs.Arg(0)
 	}
 	if path == "" {
-		fmt.Fprintln(os.Stderr, "usage: clanker-drive history <path> [--seq N]")
+		fmt.Fprintln(os.Stderr, "usage: clanker-drive history <path> [--seq N] [-o|--out FILE]")
 		os.Exit(2)
 	}
 	var seq *int64
@@ -763,8 +1119,34 @@ func cmdHistory(ctx context.Context, api *client.Client, args []string, globalJS
 		return
 	}
 	if resp.Version != nil {
-		fmt.Print(resp.Version.Content)
-		if len(resp.Version.Content) > 0 && !strings.HasSuffix(resp.Version.Content, "\n") {
+		if resp.Version.Deleted {
+			die(fmt.Errorf("seq %d is a delete tombstone", resp.Version.Seq))
+		}
+		if outPath != "" {
+			if err := writeRecordToFile(ctx, api, *resp.Version, seq, outPath); err != nil {
+				die(err)
+			}
+			fmt.Fprintf(os.Stderr, "Wrote %s@seq=%d (%s) to %s\n", resp.Version.Path, resp.Version.Seq, humanBytes(resp.Version.Size), outPath)
+			return
+		}
+		if !resp.Version.IsR2() {
+			fmt.Print(resp.Version.Content)
+			if len(resp.Version.Content) > 0 && !strings.HasSuffix(resp.Version.Content, "\n") && isStdoutTTY() {
+				fmt.Println()
+			}
+			return
+		}
+		if !isLikelyTextContentType(resp.Version.ContentType) && isStdoutTTY() {
+			die(fmt.Errorf("binary snapshot (%s, %s); pass --out <file> or redirect stdout", resp.Version.ContentType, humanBytes(resp.Version.Size)))
+		}
+		n, actualHash, err := api.DownloadBlob(ctx, resp.Version.Hash, os.Stdout, kbsync.MaxDownloadBytes)
+		if err != nil {
+			die(err)
+		}
+		if !strings.EqualFold(resp.Version.Hash, actualHash) {
+			die(fmt.Errorf("sha256 mismatch while reading history snapshot (expected %s, got %s)", resp.Version.Hash, actualHash))
+		}
+		if n > 0 && isLikelyTextContentType(resp.Version.ContentType) && isStdoutTTY() {
 			fmt.Println()
 		}
 		return
@@ -774,7 +1156,11 @@ func cmdHistory(ctx context.Context, api *client.Client, args []string, globalJS
 		if v.Deleted {
 			tag = "delete"
 		}
-		fmt.Printf("seq %-6d %-6s %6dB  %s  (%s)\n", v.Seq, tag, v.Size, v.UpdatedAt, v.UpdatedBy)
+		ctShort := strings.Split(v.ContentType, ";")[0]
+		if ctShort == "" {
+			ctShort = "text/plain"
+		}
+		fmt.Printf("seq %-6d %-6s %9s  %-22s  %s  (%s)\n", v.Seq, tag, humanBytes(v.Size), ctShort, v.UpdatedAt, v.UpdatedBy)
 	}
 }
 
@@ -796,17 +1182,7 @@ func cmdRestore(ctx context.Context, api *client.Client, args []string, globalJS
 		os.Exit(2)
 	}
 	seq := *seqFlag
-	hist, err := api.History(ctx, path, &seq)
-	if err != nil {
-		die(err)
-	}
-	if hist.Version == nil {
-		die(errors.New("version snapshot missing"))
-	}
-	if hist.Version.Deleted {
-		die(fmt.Errorf("seq %d is a delete tombstone; pick an earlier non-deleted seq", seq))
-	}
-	rec, err := api.PutFile(ctx, path, hist.Version.Content, nil, true)
+	rec, err := api.RestoreFile(ctx, path, seq)
 	if err != nil {
 		die(err)
 	}

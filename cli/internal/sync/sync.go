@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -67,6 +68,11 @@ func (e *Engine) now() time.Time {
 		return e.Now()
 	}
 	return time.Now()
+}
+
+func (e *Engine) saveManifest() error {
+	e.Manifest.SavedAt = e.now().UnixNano()
+	return SaveManifest(e.StateDir, e.Manifest)
 }
 
 func (e *Engine) openRoot() (*os.Root, error) {
@@ -177,9 +183,10 @@ func randomHex(nBytes int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// writeAtomicRoot writes data to a .cd-tmp-* file in the same parent directory inside
-// root and atomically renames it into place, refusing to traverse any symlink component.
-func writeAtomicRoot(root *os.Root, normRel string, data []byte) error {
+// writeAtomicStreamRoot creates a .cd-tmp-* file in the same parent directory inside
+// root, invokes writeFn to stream bytes into it, syncs, closes, and atomically renames
+// it into place while refusing to traverse any symlink component.
+func writeAtomicStreamRoot(root *os.Root, normRel string, writeFn func(w io.Writer) error) error {
 	if isSym, err := hasSymlinkComponent(root, normRel); err != nil {
 		return err
 	} else if isSym {
@@ -214,7 +221,7 @@ func writeAtomicRoot(root *os.Root, normRel string, data []byte) error {
 		}
 	}()
 
-	if _, err := f.Write(data); err != nil {
+	if err := writeFn(f); err != nil {
 		_ = f.Close()
 		return err
 	}
@@ -230,6 +237,59 @@ func writeAtomicRoot(root *os.Root, normRel string, data []byte) error {
 	}
 	cleanup = false
 	return nil
+}
+
+// writeAtomicRoot writes data to a .cd-tmp-* file in the same parent directory inside
+// root and atomically renames it into place, refusing to traverse any symlink component.
+func writeAtomicRoot(root *os.Root, normRel string, data []byte) error {
+	return writeAtomicStreamRoot(root, normRel, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
+}
+
+// copyFileAtomicRoot streams srcRel to dstRel inside root with O(1) RAM (32 KiB buffer).
+func copyFileAtomicRoot(root *os.Root, srcRel, dstRel string) error {
+	if isSym, err := hasSymlinkComponent(root, srcRel); err != nil {
+		return err
+	} else if isSym {
+		return fmt.Errorf("refusing to read through symlink at %q", srcRel)
+	}
+	lstatInfo, err := root.Lstat(srcRel)
+	if err != nil {
+		return err
+	}
+	if !lstatInfo.Mode().IsRegular() {
+		return fmt.Errorf("refusing to copy non-regular file at %q", srcRel)
+	}
+	src, err := root.Open(srcRel)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	fstatInfo, err := src.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(lstatInfo, fstatInfo) || !fstatInfo.Mode().IsRegular() {
+		return fmt.Errorf("refusing to read through symlink or replaced file at %q", srcRel)
+	}
+	return writeAtomicStreamRoot(root, dstRel, func(w io.Writer) error {
+		buf := make([]byte, 32*1024)
+		_, err := io.CopyBuffer(w, src, buf)
+		return err
+	})
+}
+
+func (e *Engine) recordManifestEntry(root *os.Root, normRel string, seq int64, hash string) {
+	entry := ManifestEntry{Seq: seq, Hash: hash}
+	if root != nil {
+		if info, err := root.Lstat(normRel); err == nil && info.Mode().IsRegular() {
+			entry.Size = info.Size()
+			entry.ModTime = info.ModTime().UnixNano()
+		}
+	}
+	e.Manifest.Files[normRel] = entry
 }
 
 func pruneEmptyParentsRoot(root *os.Root, normRel string) {
@@ -255,23 +315,27 @@ func pruneEmptyParentsRoot(root *os.Root, normRel string) {
 }
 
 type localFileState struct {
-	exists    bool
-	exactCase bool
-	actualRel string
-	isRegular bool
-	isSymlink bool
-	tooLarge  bool
-	size      int64
-	bytes     []byte
-	hash      string
+	exists      bool
+	exactCase   bool
+	actualRel   string
+	isRegular   bool
+	isSymlink   bool
+	tooLarge    bool
+	isUTF8      bool
+	size        int64
+	modTime     time.Time
+	bytes       []byte // populated only when size <= InlineMaxBytes && isUTF8
+	contentType string
+	hash        string
 }
 
 func readLocalStateRoot(root *os.Root, normRel string) (localFileState, error) {
 	return readLocalStateKnown(root, normRel, "")
 }
 
-// readLocalStateKnown reads a file inside root, avoiding an O(N) ReadDir walk when
-// knownActualRel was already discovered by WalkDir in the current PushAll pass.
+// readLocalStateKnown streams a file inside root in 32 KiB chunks to compute its SHA-256
+// and MIME type without buffering large/binary files in RAM. Only UTF-8 files <= InlineMaxBytes
+// retain their bytes in memory.
 func readLocalStateKnown(root *os.Root, normRel, knownActualRel string) (localFileState, error) {
 	var actualRel string
 	var exactCase, exists, isSym bool
@@ -339,29 +403,72 @@ func readLocalStateKnown(root *os.Root, normRel, knownActualRel string) (localFi
 		return localFileState{exists: true, exactCase: exactCase, actualRel: actualRel, isSymlink: true}, nil
 	}
 
-	data, err := io.ReadAll(io.LimitReader(f, MaxFileBytes+1))
-	if err != nil {
-		return localFileState{}, err
+	hasher := sha256.New()
+	chunk := make([]byte, 32*1024)
+	var inlineBuf []byte
+	keepInline := true
+	sniff := make([]byte, 0, 512)
+	var total int64
+
+	for {
+		n, readErr := f.Read(chunk)
+		if n > 0 {
+			part := chunk[:n]
+			total += int64(n)
+			if total > MaxFileBytes {
+				return localFileState{
+					exists:    true,
+					exactCase: exactCase,
+					actualRel: actualRel,
+					isRegular: true,
+					tooLarge:  true,
+					size:      total,
+				}, nil
+			}
+			_, _ = hasher.Write(part)
+			if len(sniff) < 512 {
+				need := 512 - len(sniff)
+				if need > len(part) {
+					need = len(part)
+				}
+				sniff = append(sniff, part[:need]...)
+			}
+			if keepInline {
+				if total <= InlineMaxBytes {
+					inlineBuf = append(inlineBuf, part...)
+				} else {
+					inlineBuf = nil
+					keepInline = false
+				}
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return localFileState{}, readErr
+		}
 	}
-	if len(data) > MaxFileBytes {
-		return localFileState{
-			exists:    true,
-			exactCase: exactCase,
-			actualRel: actualRel,
-			isRegular: true,
-			tooLarge:  true,
-			size:      int64(len(data)),
-		}, nil
+
+	isUTF8 := false
+	if keepInline {
+		isUTF8 = utf8.Valid(inlineBuf)
+		if !isUTF8 {
+			inlineBuf = nil
+		}
 	}
 
 	return localFileState{
-		exists:    true,
-		exactCase: exactCase,
-		actualRel: actualRel,
-		isRegular: true,
-		size:      int64(len(data)),
-		bytes:     data,
-		hash:      SHA256Hex(data),
+		exists:      true,
+		exactCase:   exactCase,
+		actualRel:   actualRel,
+		isRegular:   true,
+		isUTF8:      isUTF8,
+		size:        total,
+		modTime:     fstatInfo.ModTime(),
+		bytes:       inlineBuf,
+		contentType: DetectContentType(normRel, sniff, isUTF8),
+		hash:        hex.EncodeToString(hasher.Sum(nil)),
 	}, nil
 }
 
@@ -427,7 +534,7 @@ func (e *Engine) PullRemote(ctx context.Context) (createdConflicts []string, pul
 		}
 
 		for _, ch := range resp.Changes {
-			cPath, didPull, didDel, err := e.applyRemoteChange(root, ch)
+			cPath, didPull, didDel, err := e.applyRemoteChange(ctx, root, ch)
 			if err != nil {
 				return createdConflicts, pulled, deleted, err
 			}
@@ -449,20 +556,63 @@ func (e *Engine) PullRemote(ctx context.Context) (createdConflicts []string, pul
 			if resp.LatestSeq > e.Manifest.LastSeq {
 				e.Manifest.LastSeq = resp.LatestSeq
 			}
-			if err := SaveManifest(e.StateDir, e.Manifest); err != nil {
+			if err := e.saveManifest(); err != nil {
 				return createdConflicts, pulled, deleted, err
 			}
 			break
 		}
 
-		if err := SaveManifest(e.StateDir, e.Manifest); err != nil {
+		if err := e.saveManifest(); err != nil {
 			return createdConflicts, pulled, deleted, err
 		}
 	}
 	return createdConflicts, pulled, deleted, nil
 }
 
-func (e *Engine) applyRemoteChange(root *os.Root, ch client.FileRecord) (conflictPath string, pulled bool, deleted bool, err error) {
+func (e *Engine) writeRemoteRecord(ctx context.Context, root *os.Root, normPath string, rec client.FileRecord) (string, error) {
+	if !rec.IsR2() {
+		actualHash := SHA256Hex([]byte(rec.Content))
+		if rec.Hash != "" && actualHash != rec.Hash {
+			return "", fmt.Errorf("server content hash mismatch for %q", normPath)
+		}
+		if err := writeAtomicRoot(root, normPath, []byte(rec.Content)); err != nil {
+			return "", err
+		}
+		return actualHash, nil
+	}
+	if rec.Hash == "" {
+		return "", fmt.Errorf("server returned R2 file %q without hash", normPath)
+	}
+	maxDown := int64(MaxFileBytes)
+	if rec.Size > maxDown {
+		maxDown = rec.Size
+	}
+	if maxDown > MaxDownloadBytes {
+		maxDown = MaxDownloadBytes
+	}
+	var actualHash string
+	var written int64
+	err := writeAtomicStreamRoot(root, normPath, func(w io.Writer) error {
+		var dlErr error
+		written, actualHash, dlErr = e.Client.DownloadBlob(ctx, rec.Hash, w, maxDown)
+		if dlErr != nil {
+			return dlErr
+		}
+		if !strings.EqualFold(actualHash, rec.Hash) {
+			return fmt.Errorf("blob hash mismatch for %q: expected %s, got %s", normPath, rec.Hash, actualHash)
+		}
+		if rec.Size >= 0 && written != rec.Size {
+			return fmt.Errorf("blob size mismatch for %q: expected %d, got %d", normPath, rec.Size, written)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return actualHash, nil
+}
+
+func (e *Engine) applyRemoteChange(ctx context.Context, root *os.Root, ch client.FileRecord) (conflictPath string, pulled bool, deleted bool, err error) {
 	// Validate remote path before touching the local filesystem (blocks path traversal
 	// and OS-unrepresentable names without stalling LastSeq).
 	normPath, pathErr := NormalizeRelPath(ch.Path)
@@ -476,7 +626,7 @@ func (e *Engine) applyRemoteChange(root *os.Root, ch client.FileRecord) (conflic
 		return "", false, false, nil
 	}
 
-	if !ch.Deleted {
+	if !ch.Deleted && !ch.IsR2() {
 		actualHash := SHA256Hex([]byte(ch.Content))
 		if ch.Hash != "" && actualHash != ch.Hash {
 			return "", false, false, fmt.Errorf("server content hash mismatch for %q", normPath)
@@ -531,32 +681,50 @@ func (e *Engine) applyRemoteChange(root *os.Root, ch client.FileRecord) (conflic
 	}
 
 	if local.exists && local.exactCase && local.hash == ch.Hash {
-		// Already identical on disk with exact case.
-		e.Manifest.Files[normPath] = ManifestEntry{Seq: ch.Seq, Hash: ch.Hash}
+		// Already identical on disk with exact case (0 bytes downloaded for R2!).
+		e.recordManifestEntry(root, normPath, ch.Seq, ch.Hash)
 		return "", false, false, nil
 	}
 
 	// Same content on a case-insensitive filesystem with different on-disk case:
-	// remove old-case file and any emptied old-case parent dirs before recreating
-	// with canonical remote casing so APFS/NTFS updates directory casing too.
+	// copy to temp or rewrite with canonical casing without re-downloading R2 blobs.
 	if local.exists && !local.exactCase && local.hash == ch.Hash {
-		if err := root.Remove(local.actualRel); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", false, false, err
+		if ch.IsR2() {
+			tmpSuffix, rErr := randomHex(8)
+			if rErr != nil {
+				return "", false, false, rErr
+			}
+			stageRel := ".cd-tmp-case-" + tmpSuffix
+			if err := copyFileAtomicRoot(root, local.actualRel, stageRel); err != nil {
+				return "", false, false, err
+			}
+			defer func() { _ = root.Remove(stageRel) }()
+			if err := root.Remove(local.actualRel); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return "", false, false, err
+			}
+			pruneEmptyParentsRoot(root, local.actualRel)
+			if err := copyFileAtomicRoot(root, stageRel, normPath); err != nil {
+				return "", false, false, err
+			}
+		} else {
+			if err := root.Remove(local.actualRel); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return "", false, false, err
+			}
+			pruneEmptyParentsRoot(root, local.actualRel)
+			if err := writeAtomicRoot(root, normPath, []byte(ch.Content)); err != nil {
+				return "", false, false, err
+			}
 		}
-		pruneEmptyParentsRoot(root, local.actualRel)
-		if err := writeAtomicRoot(root, normPath, []byte(ch.Content)); err != nil {
-			return "", false, false, err
-		}
-		e.Manifest.Files[normPath] = ManifestEntry{Seq: ch.Seq, Hash: ch.Hash}
+		e.recordManifestEntry(root, normPath, ch.Seq, ch.Hash)
 		return "", true, false, nil
 	}
 
 	if !local.exists || (local.exactCase && tracked && local.hash == entry.Hash) {
 		// Local is absent OR local is clean and matches manifest -> safe to apply remote.
-		if err := writeAtomicRoot(root, normPath, []byte(ch.Content)); err != nil {
+		if _, err := e.writeRemoteRecord(ctx, root, normPath, ch); err != nil {
 			return "", false, false, err
 		}
-		e.Manifest.Files[normPath] = ManifestEntry{Seq: ch.Seq, Hash: ch.Hash}
+		e.recordManifestEntry(root, normPath, ch.Seq, ch.Hash)
 		return "", true, false, nil
 	}
 
@@ -566,7 +734,7 @@ func (e *Engine) applyRemoteChange(root *os.Root, ch client.FileRecord) (conflic
 		if !errors.Is(statErr, os.ErrNotExist) {
 			return "", false, false, statErr
 		}
-		if err := writeAtomicRoot(root, cPath, local.bytes); err != nil {
+		if err := copyFileAtomicRoot(root, local.actualRel, cPath); err != nil {
 			return "", false, false, err
 		}
 	}
@@ -578,10 +746,10 @@ func (e *Engine) applyRemoteChange(root *os.Root, ch client.FileRecord) (conflic
 		}
 		pruneEmptyParentsRoot(root, local.actualRel)
 	}
-	if err := writeAtomicRoot(root, normPath, []byte(ch.Content)); err != nil {
+	if _, err := e.writeRemoteRecord(ctx, root, normPath, ch); err != nil {
 		return "", false, false, err
 	}
-	e.Manifest.Files[normPath] = ManifestEntry{Seq: ch.Seq, Hash: ch.Hash}
+	e.recordManifestEntry(root, normPath, ch.Seq, ch.Hash)
 	return cPath, true, false, nil
 }
 
@@ -644,6 +812,8 @@ func (e *Engine) handleCaseOnlyRenames(
 		delete(e.Manifest.Files, oldPath)
 		delete(e.Skipped, oldPath)
 		delete(e.Skipped, np)
+		// Leave stat-cache (Size/ModTime) empty so the subsequent PushAll loop hashes np
+		// and pushes any local edits made alongside the case-only rename.
 		e.Manifest.Files[np] = ManifestEntry{Seq: resp.File.Seq, Hash: resp.File.Hash}
 		if resp.File.Seq == e.Manifest.LastSeq+2 || resp.File.Seq == e.Manifest.LastSeq+1 {
 			e.Manifest.LastSeq = resp.File.Seq
@@ -753,6 +923,17 @@ func (e *Engine) PushAll(ctx context.Context) (Summary, error) {
 	}
 
 	for _, p := range diskPaths {
+		// Fast-path stat cache in PushAll: skip re-hashing unchanged files when size + mtime match
+		// and mtime was at least 2s older than when the manifest was saved (classic racy-git check).
+		if entry, tracked := e.Manifest.Files[p]; tracked && entry.ModTime != 0 && e.Manifest.SavedAt > 0 {
+			if info, statErr := root.Lstat(actualByNorm[p]); statErr == nil &&
+				info.Mode().IsRegular() &&
+				info.Size() == entry.Size &&
+				info.ModTime().UnixNano() == entry.ModTime &&
+				e.Manifest.SavedAt-info.ModTime().UnixNano() > int64(2*time.Second) {
+				continue
+			}
+		}
 		if err := e.pushOne(ctx, root, p, actualByNorm[p], &sum); err != nil {
 			return sum, err
 		}
@@ -769,7 +950,7 @@ func (e *Engine) PushAll(ctx context.Context) (Summary, error) {
 		}
 	}
 
-	if err := SaveManifest(e.StateDir, e.Manifest); err != nil {
+	if err := e.saveManifest(); err != nil {
 		return sum, err
 	}
 	sum.LastSeq = e.Manifest.LastSeq
@@ -882,7 +1063,7 @@ func (e *Engine) PushPaths(ctx context.Context, relPaths []string) (Summary, err
 		}
 	}
 
-	if err := SaveManifest(e.StateDir, e.Manifest); err != nil {
+	if err := e.saveManifest(); err != nil {
 		return sum, err
 	}
 	sum.LastSeq = e.Manifest.LastSeq
@@ -930,7 +1111,84 @@ func (e *Engine) deleteOne(ctx context.Context, normPath string, sum *Summary) e
 	return nil
 }
 
+var errLocalChangedDuringUpload = errors.New("local file changed during streaming upload")
+
+func (e *Engine) uploadLocal(ctx context.Context, root *os.Root, normPath string, local localFileState, baseSeq *int64) (client.FileRecord, bool, error) {
+	// Fast path: small UTF-8 text goes inline via JSON PUT /v1/file.
+	if local.isUTF8 && local.size <= InlineMaxBytes {
+		rec, err := e.Client.PutFileWithType(ctx, normPath, string(local.bytes), local.contentType, baseSeq, false)
+		return rec, false, err
+	}
+
+	// Binary or > InlineMaxBytes: try 0-byte dedup commit first, then stream PUT /v1/file/raw.
+	rec, err := e.Client.CommitBlob(ctx, normPath, local.hash, local.size, local.contentType, baseSeq, false)
+	if err == nil {
+		return rec, false, nil
+	}
+	var apiErr *client.APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.Status == 501 && apiErr.Code == "blob_storage_not_configured" {
+			return e.fallbackNoR2Upload(ctx, root, normPath, local, baseSeq)
+		}
+		if apiErr.Status != 404 || apiErr.Code != "blob_missing" {
+			return rec, false, err
+		}
+	} else {
+		return rec, false, err
+	}
+
+	// Stream bytes directly from *os.Root into PUT /v1/file/raw.
+	lstatInfo, statErr := root.Lstat(local.actualRel)
+	if statErr != nil {
+		return client.FileRecord{}, false, statErr
+	}
+	if lstatInfo.Mode()&os.ModeSymlink != 0 || !lstatInfo.Mode().IsRegular() {
+		return client.FileRecord{}, false, errLocalChangedDuringUpload
+	}
+	f, openErr := root.Open(local.actualRel)
+	if openErr != nil {
+		return client.FileRecord{}, false, openErr
+	}
+	defer f.Close()
+
+	fstatInfo, fstatErr := f.Stat()
+	if fstatErr != nil {
+		return client.FileRecord{}, false, fstatErr
+	}
+	if !os.SameFile(lstatInfo, fstatInfo) || !fstatInfo.Mode().IsRegular() ||
+		fstatInfo.Size() != local.size || !fstatInfo.ModTime().Equal(local.modTime) {
+		return client.FileRecord{}, false, errLocalChangedDuringUpload
+	}
+
+	rec, err = e.Client.PutFileRaw(ctx, normPath, io.LimitReader(f, local.size), local.size, local.hash, local.contentType, baseSeq, false)
+	if err != nil && errors.As(err, &apiErr) && apiErr.Status == 501 && apiErr.Code == "blob_storage_not_configured" {
+		return e.fallbackNoR2Upload(ctx, root, normPath, local, baseSeq)
+	}
+	return rec, false, err
+}
+
+// fallbackNoR2Upload preserves legacy 2 MiB UTF-8 support when DRIVE_BUCKET is not bound on the server.
+func (e *Engine) fallbackNoR2Upload(ctx context.Context, root *os.Root, normPath string, local localFileState, baseSeq *int64) (client.FileRecord, bool, error) {
+	if local.size <= LegacyInlineMaxBytes {
+		f, err := root.Open(local.actualRel)
+		if err == nil {
+			raw, rErr := io.ReadAll(io.LimitReader(f, LegacyInlineMaxBytes+1))
+			_ = f.Close()
+			if rErr == nil && int64(len(raw)) <= LegacyInlineMaxBytes && utf8.Valid(raw) {
+				rec, pErr := e.Client.PutFileWithType(ctx, normPath, string(raw), local.contentType, baseSeq, false)
+				return rec, false, pErr
+			}
+		}
+	}
+	e.Skipped[normPath] = "blob-storage-not-configured"
+	return client.FileRecord{}, true, nil
+}
+
 func (e *Engine) pushOne(ctx context.Context, root *os.Root, normPath, knownActualRel string, sum *Summary) error {
+	return e.pushOneAttempt(ctx, root, normPath, knownActualRel, sum, 0)
+}
+
+func (e *Engine) pushOneAttempt(ctx context.Context, root *os.Root, normPath, knownActualRel string, sum *Summary, attempt int) error {
 	local, err := readLocalStateKnown(root, normPath, knownActualRel)
 	if err != nil {
 		return err
@@ -953,15 +1211,12 @@ func (e *Engine) pushOne(ctx context.Context, root *os.Root, normPath, knownActu
 		e.Skipped[normPath] = fmt.Sprintf("too-large (%d bytes > %d)", local.size, MaxFileBytes)
 		return nil
 	}
-	if !utf8.Valid(local.bytes) {
-		e.Skipped[normPath] = "non-utf8"
-		return nil
-	}
 	delete(e.Skipped, normPath)
 
 	entry, tracked := e.Manifest.Files[normPath]
 	if tracked && entry.Hash == local.hash {
-		// Unchanged since manifest -> skip (prevents echo loops).
+		// Unchanged since manifest -> skip (prevents echo loops), refreshing stat cache.
+		e.recordManifestEntry(root, normPath, entry.Seq, entry.Hash)
 		return nil
 	}
 
@@ -969,9 +1224,24 @@ func (e *Engine) pushOne(ctx context.Context, root *os.Root, normPath, knownActu
 	if tracked {
 		baseSeq = entry.Seq
 	}
-	resp, err := e.Client.PutFile(ctx, normPath, string(local.bytes), &baseSeq, false)
+	resp, skipped, err := e.uploadLocal(ctx, root, normPath, local, &baseSeq)
+	if skipped {
+		return nil
+	}
 	if err != nil {
+		// Retry once on transient mid-write change or GC collision.
 		var apiErr *client.APIError
+		isTransient := errors.Is(err, errLocalChangedDuringUpload) ||
+			(errors.As(err, &apiErr) && (apiErr.Code == "hash_mismatch" || apiErr.Code == "incomplete_body" || apiErr.Code == "retry_later"))
+		if isTransient && attempt == 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(150 * time.Millisecond):
+			}
+			return e.pushOneAttempt(ctx, root, normPath, "", sum, attempt+1)
+		}
+
 		if errors.As(err, &apiErr) && apiErr.Status == 409 {
 			switch apiErr.Code {
 			case "conflict":
@@ -979,35 +1249,40 @@ func (e *Engine) pushOne(ctx context.Context, root *os.Root, normPath, knownActu
 					// Remote deleted or reset while we edited locally -> resurrect with base_seq=0.
 					delete(e.Manifest.Files, normPath)
 					zero := int64(0)
-					resp2, err2 := e.Client.PutFile(ctx, normPath, string(local.bytes), &zero, false)
+					resp2, skipped2, err2 := e.uploadLocal(ctx, root, normPath, local, &zero)
+					if skipped2 {
+						return nil
+					}
 					if err2 != nil {
 						return err2
 					}
-					e.Manifest.Files[normPath] = ManifestEntry{Seq: resp2.Seq, Hash: resp2.Hash}
+					e.Manifest.Files[normPath] = ManifestEntry{
+						Seq:     resp2.Seq,
+						Hash:    resp2.Hash,
+						Size:    local.size,
+						ModTime: local.modTime.UnixNano(),
+					}
 					if resp2.Seq == e.Manifest.LastSeq+1 {
 						e.Manifest.LastSeq = resp2.Seq
 					}
 					sum.Pushed++
 					return nil
 				}
-				// True edit-vs-edit conflict: verify remote hash, save local copy to .conflict file, apply remote.
-				remoteHash := SHA256Hex([]byte(apiErr.Current.Content))
-				if apiErr.Current.Hash != "" && remoteHash != apiErr.Current.Hash {
-					return fmt.Errorf("server content hash mismatch on 409 for %q", normPath)
-				}
+				// True edit-vs-edit conflict: save local copy to .conflict file via streaming copy, apply remote.
 				cPath := ConflictPath(normPath, e.Device, e.now(), local.hash)
 				if _, statErr := root.Lstat(cPath); statErr != nil {
 					if !errors.Is(statErr, os.ErrNotExist) {
 						return statErr
 					}
-					if err := writeAtomicRoot(root, cPath, local.bytes); err != nil {
+					if err := copyFileAtomicRoot(root, local.actualRel, cPath); err != nil {
 						return err
 					}
 				}
-				if err := writeAtomicRoot(root, normPath, []byte(apiErr.Current.Content)); err != nil {
+				remoteHash, err := e.writeRemoteRecord(ctx, root, normPath, *apiErr.Current)
+				if err != nil {
 					return err
 				}
-				e.Manifest.Files[normPath] = ManifestEntry{Seq: apiErr.Current.Seq, Hash: remoteHash}
+				e.recordManifestEntry(root, normPath, apiErr.Current.Seq, remoteHash)
 				sum.Conflicts = append(sum.Conflicts, cPath)
 				sum.Pulled++
 				// Push conflict file so all devices see it.
@@ -1020,7 +1295,12 @@ func (e *Engine) pushOne(ctx context.Context, root *os.Root, normPath, knownActu
 		return err
 	}
 
-	e.Manifest.Files[normPath] = ManifestEntry{Seq: resp.Seq, Hash: resp.Hash}
+	e.Manifest.Files[normPath] = ManifestEntry{
+		Seq:     resp.Seq,
+		Hash:    resp.Hash,
+		Size:    local.size,
+		ModTime: local.modTime.UnixNano(),
+	}
 	if resp.Seq == e.Manifest.LastSeq+1 {
 		e.Manifest.LastSeq = resp.Seq
 	}

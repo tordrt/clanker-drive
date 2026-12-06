@@ -3,6 +3,8 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,13 +22,20 @@ import (
 )
 
 type FileMeta struct {
-	Path      string `json:"path"`
-	Hash      string `json:"hash"`
-	Size      int    `json:"size"`
-	Seq       int64  `json:"seq"`
-	Deleted   bool   `json:"deleted"`
-	UpdatedAt string `json:"updated_at"`
-	UpdatedBy string `json:"updated_by"`
+	Path        string `json:"path"`
+	Hash        string `json:"hash"`
+	Size        int64  `json:"size"`
+	Seq         int64  `json:"seq"`
+	Deleted     bool   `json:"deleted"`
+	Storage     string `json:"storage,omitempty"`
+	ContentType string `json:"content_type,omitempty"`
+	BlobKey     string `json:"blob_key,omitempty"`
+	UpdatedAt   string `json:"updated_at"`
+	UpdatedBy   string `json:"updated_by"`
+}
+
+func (m FileMeta) IsR2() bool {
+	return m.Storage == "r2"
 }
 
 type FileRecord struct {
@@ -61,10 +70,13 @@ type MoveResponse struct {
 }
 
 type SearchHit struct {
-	Path      string `json:"path"`
-	Seq       int64  `json:"seq"`
-	UpdatedAt string `json:"updated_at"`
-	Snippet   string `json:"snippet"`
+	Path        string `json:"path"`
+	Seq         int64  `json:"seq"`
+	Size        int64  `json:"size,omitempty"`
+	Storage     string `json:"storage,omitempty"`
+	ContentType string `json:"content_type,omitempty"`
+	UpdatedAt   string `json:"updated_at"`
+	Snippet     string `json:"snippet"`
 }
 
 type SearchResponse struct {
@@ -74,12 +86,15 @@ type SearchResponse struct {
 }
 
 type VersionSummary struct {
-	Seq       int64  `json:"seq"`
-	Hash      string `json:"hash"`
-	Size      int    `json:"size"`
-	Deleted   bool   `json:"deleted"`
-	UpdatedAt string `json:"updated_at"`
-	UpdatedBy string `json:"updated_by"`
+	Seq         int64  `json:"seq"`
+	Hash        string `json:"hash"`
+	Size        int64  `json:"size"`
+	Deleted     bool   `json:"deleted"`
+	Storage     string `json:"storage,omitempty"`
+	ContentType string `json:"content_type,omitempty"`
+	BlobKey     string `json:"blob_key,omitempty"`
+	UpdatedAt   string `json:"updated_at"`
+	UpdatedBy   string `json:"updated_by"`
 }
 
 type HistoryResponse struct {
@@ -90,12 +105,18 @@ type HistoryResponse struct {
 
 type HealthResponse struct {
 	LiveFiles        int   `json:"live_files"`
+	InlineFiles      int   `json:"inline_files"`
+	R2Files          int   `json:"r2_files"`
 	Tombstones       int   `json:"tombstones"`
 	LatestSeq        int64 `json:"latest_seq"`
 	TotalBytes       int64 `json:"total_bytes"`
 	VersionsCount    int64 `json:"versions_count"`
 	VersionsBytes    int64 `json:"versions_bytes"`
 	ConnectedClients int   `json:"connected_clients"`
+	BlobStorage      bool  `json:"blob_storage"`
+	InlineMaxBytes   int64 `json:"inline_max_bytes"`
+	MaxFileBytes     int64 `json:"max_file_bytes"`
+	DBSizeBytes      int64 `json:"db_size_bytes"`
 }
 
 type ChangeNotify struct {
@@ -124,6 +145,7 @@ type Client struct {
 	BaseURL       string
 	Token         string
 	HTTP          *http.Client
+	StreamHTTP    *http.Client
 	serverVersion atomic.Int64
 }
 
@@ -178,17 +200,64 @@ func New(baseURL, token string) *Client {
 	transport.MaxIdleConns = 16
 	transport.MaxIdleConnsPerHost = 8
 	transport.IdleConnTimeout = 90 * time.Second
+
+	streamTransport := transport.Clone()
+	streamTransport.TLSHandshakeTimeout = 15 * time.Second
+	streamTransport.ResponseHeaderTimeout = 60 * time.Second
+
+	noRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	return &Client{
 		BaseURL: strings.TrimRight(baseURL, "/"),
 		Token:   token,
 		HTTP: &http.Client{
-			Transport: transport,
-			Timeout:   60 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+			Transport:     transport,
+			Timeout:       60 * time.Second,
+			CheckRedirect: noRedirect,
+		},
+		StreamHTTP: &http.Client{
+			Transport:     streamTransport,
+			CheckRedirect: noRedirect,
 		},
 	}
+}
+
+func (c *Client) streamHTTP() *http.Client {
+	if c.StreamHTTP != nil {
+		return c.StreamHTTP
+	}
+	return c.HTTP
+}
+
+func parseAPIError(status int, raw []byte) *APIError {
+	apiErr := &APIError{
+		Status:  status,
+		Code:    "http_error",
+		Message: strings.TrimSpace(string(raw)),
+	}
+	var env struct {
+		Error struct {
+			Code    string          `json:"code"`
+			Message string          `json:"message"`
+			Details json.RawMessage `json:"details"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &env) == nil && env.Error.Code != "" {
+		apiErr.Code = env.Error.Code
+		apiErr.Message = env.Error.Message
+		if len(env.Error.Details) > 0 {
+			var det struct {
+				Current      *FileRecord `json:"current"`
+				ExistingPath string      `json:"existing_path"`
+			}
+			if json.Unmarshal(env.Error.Details, &det) == nil {
+				apiErr.Current = det.Current
+				apiErr.ExistingPath = det.ExistingPath
+			}
+		}
+	}
+	return apiErr
 }
 
 func (c *Client) ServerVersion() int64 {
@@ -244,33 +313,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, query url.Valu
 		return fmt.Errorf("unexpected HTTP redirect (%d) from server", resp.StatusCode)
 	}
 	if resp.StatusCode >= 400 {
-		apiErr := &APIError{
-			Status:  resp.StatusCode,
-			Code:    "http_error",
-			Message: strings.TrimSpace(string(raw)),
-		}
-		var env struct {
-			Error struct {
-				Code    string          `json:"code"`
-				Message string          `json:"message"`
-				Details json.RawMessage `json:"details"`
-			} `json:"error"`
-		}
-		if json.Unmarshal(raw, &env) == nil && env.Error.Code != "" {
-			apiErr.Code = env.Error.Code
-			apiErr.Message = env.Error.Message
-			if len(env.Error.Details) > 0 {
-				var det struct {
-					Current      *FileRecord `json:"current"`
-					ExistingPath string      `json:"existing_path"`
-				}
-				if json.Unmarshal(env.Error.Details, &det) == nil {
-					apiErr.Current = det.Current
-					apiErr.ExistingPath = det.ExistingPath
-				}
-			}
-		}
-		return apiErr
+		return parseAPIError(resp.StatusCode, raw)
 	}
 
 	if out != nil && len(raw) > 0 {
@@ -320,9 +363,16 @@ func (c *Client) GetFile(ctx context.Context, path string) (FileRecord, error) {
 }
 
 func (c *Client) PutFile(ctx context.Context, path, content string, baseSeq *int64, force bool) (FileRecord, error) {
+	return c.PutFileWithType(ctx, path, content, "", baseSeq, force)
+}
+
+func (c *Client) PutFileWithType(ctx context.Context, path, content, contentType string, baseSeq *int64, force bool) (FileRecord, error) {
 	payload := map[string]any{
 		"path":    path,
 		"content": content,
+	}
+	if contentType != "" {
+		payload["content_type"] = contentType
 	}
 	if baseSeq != nil {
 		payload["base_seq"] = *baseSeq
@@ -332,6 +382,175 @@ func (c *Client) PutFile(ctx context.Context, path, content string, baseSeq *int
 	}
 	var out FileRecord
 	err := c.doJSON(ctx, http.MethodPut, "/v1/file", nil, payload, &out)
+	return out, err
+}
+
+// CommitBlob attempts a 0-byte metadata-only commit when an identical R2 blob already exists.
+func (c *Client) CommitBlob(ctx context.Context, path, sha256Hex string, size int64, contentType string, baseSeq *int64, force bool) (FileRecord, error) {
+	payload := map[string]any{
+		"path": path,
+		"hash": strings.ToLower(sha256Hex),
+		"size": size,
+	}
+	if contentType != "" {
+		payload["content_type"] = contentType
+	}
+	if baseSeq != nil {
+		payload["base_seq"] = *baseSeq
+	}
+	if force {
+		payload["force"] = true
+	}
+	var out FileRecord
+	err := c.doJSON(ctx, http.MethodPost, "/v1/file/commit", nil, payload, &out)
+	return out, err
+}
+
+// PutFileRaw streams a file body directly to PUT /v1/file/raw with exact Content-Length and SHA-256 verification.
+func (c *Client) PutFileRaw(ctx context.Context, path string, body io.Reader, size int64, sha256Hex, contentType string, baseSeq *int64, force bool) (FileRecord, error) {
+	var out FileRecord
+	if err := ValidateBaseURL(c.BaseURL); err != nil {
+		return out, err
+	}
+	q := url.Values{}
+	q.Set("path", path)
+	if baseSeq != nil {
+		q.Set("base_seq", strconv.FormatInt(*baseSeq, 10))
+	}
+	if force {
+		q.Set("force", "1")
+	}
+	u := c.BaseURL + "/v1/file/raw?" + q.Encode()
+
+	var reqBody io.Reader = body
+	if size == 0 {
+		reqBody = http.NoBody
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, reqBody)
+	if err != nil {
+		return out, err
+	}
+	req.ContentLength = size
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	req.Header.Set("X-Clanker-Drive-SHA256", strings.ToLower(sha256Hex))
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	req.Header.Set("Content-Type", contentType)
+
+	resp, err := c.streamHTTP().Do(req)
+	if err != nil {
+		return out, err
+	}
+	defer resp.Body.Close()
+	c.recordVersion(resp.Header)
+
+	raw, err := readBodyLimited(resp.Body, maxJSONResponseBytes)
+	if err != nil {
+		return out, err
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return out, fmt.Errorf("unexpected HTTP redirect (%d) from server", resp.StatusCode)
+	}
+	if resp.StatusCode >= 400 {
+		return out, parseAPIError(resp.StatusCode, raw)
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return out, fmt.Errorf("decode response: %w", err)
+		}
+	}
+	return out, nil
+}
+
+func (c *Client) downloadStream(ctx context.Context, endpoint string, query url.Values, dst io.Writer, maxBytes int64) (written int64, expectedHash, actualHash, contentType string, err error) {
+	if err := ValidateBaseURL(c.BaseURL); err != nil {
+		return 0, "", "", "", err
+	}
+	u := c.BaseURL + endpoint
+	if len(query) > 0 {
+		u += "?" + query.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return 0, "", "", "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+
+	resp, err := c.streamHTTP().Do(req)
+	if err != nil {
+		return 0, "", "", "", err
+	}
+	defer resp.Body.Close()
+	c.recordVersion(resp.Header)
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return 0, "", "", "", fmt.Errorf("unexpected HTTP redirect (%d) from server", resp.StatusCode)
+	}
+	if resp.StatusCode >= 400 {
+		raw, _ := readBodyLimited(resp.Body, maxJSONResponseBytes)
+		return 0, "", "", "", parseAPIError(resp.StatusCode, raw)
+	}
+
+	h := sha256.New()
+	var r io.Reader = resp.Body
+	if maxBytes > 0 {
+		r = io.LimitReader(resp.Body, maxBytes+1)
+	}
+	buf := make([]byte, 32*1024)
+	n, copyErr := io.CopyBuffer(io.MultiWriter(dst, h), r, buf)
+	if copyErr != nil {
+		return n, "", "", "", copyErr
+	}
+	if maxBytes > 0 && n > maxBytes {
+		return n, "", "", "", fmt.Errorf("downloaded stream exceeds %d byte limit", maxBytes)
+	}
+	return n, strings.ToLower(strings.TrimSpace(resp.Header.Get("X-Clanker-Drive-SHA256"))), hex.EncodeToString(h.Sum(nil)), resp.Header.Get("Content-Type"), nil
+}
+
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < 64; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// DownloadBlob streams GET /v1/blob/:hash directly into dst while computing SHA-256.
+func (c *Client) DownloadBlob(ctx context.Context, hash string, dst io.Writer, maxBytes int64) (written int64, actualHash string, err error) {
+	if !isValidSHA256Hex(hash) {
+		return 0, "", fmt.Errorf("invalid blob sha256 hash %q", hash)
+	}
+	n, _, actual, _, err := c.downloadStream(ctx, "/v1/blob/"+strings.ToLower(hash), nil, dst, maxBytes)
+	return n, actual, err
+}
+
+// DownloadFileRaw streams GET /v1/file?path=...&raw=1 (or /v1/history?path=...&seq=...&raw=1) into dst.
+func (c *Client) DownloadFileRaw(ctx context.Context, path string, seq *int64, dst io.Writer, maxBytes int64) (written int64, expectedHash, actualHash, contentType string, err error) {
+	q := url.Values{}
+	q.Set("path", path)
+	q.Set("raw", "1")
+	endpoint := "/v1/file"
+	if seq != nil {
+		endpoint = "/v1/history"
+		q.Set("seq", strconv.FormatInt(*seq, 10))
+	}
+	return c.downloadStream(ctx, endpoint, q, dst, maxBytes)
+}
+
+// RestoreFile restores a historical version server-side via POST /v1/restore.
+func (c *Client) RestoreFile(ctx context.Context, path string, seq int64) (FileRecord, error) {
+	payload := map[string]any{
+		"path": path,
+		"seq":  seq,
+	}
+	var out FileRecord
+	err := c.doJSON(ctx, http.MethodPost, "/v1/restore", nil, payload, &out)
 	return out, err
 }
 

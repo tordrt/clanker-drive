@@ -2,14 +2,25 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env.d.ts";
 import { sha256Hex, validTokenHashes } from "./auth.ts";
 import {
+  DEFAULT_BINARY_CONTENT_TYPE,
+  DEFAULT_INLINE_MAX_BYTES,
+  DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_PRESSURE_BYTES,
+  DEFAULT_TEXT_CONTENT_TYPE,
   DriveError,
+  MAX_FILE_BYTES,
   MAX_QUERY_CHARS,
   buildFtsQuery,
+  isValidSha256Hex,
   normalizePath,
   normalizePrefix,
   parentPrefixes,
+  parseEnvBytes,
+  sanitizeContentType,
   validateContent,
 } from "./paths.ts";
+
+export type StorageKind = "inline" | "r2";
 
 export interface FileMeta {
   path: string;
@@ -17,6 +28,9 @@ export interface FileMeta {
   size: number;
   seq: number;
   deleted: boolean;
+  storage: StorageKind;
+  content_type: string;
+  blob_key?: string | null;
   updated_at: string;
   updated_by: string;
 }
@@ -30,6 +44,9 @@ export interface VersionSummary {
   hash: string;
   size: number;
   deleted: boolean;
+  storage: StorageKind;
+  content_type: string;
+  blob_key?: string | null;
   updated_at: string;
   updated_by: string;
 }
@@ -37,6 +54,9 @@ export interface VersionSummary {
 export interface SearchHit {
   path: string;
   seq: number;
+  size: number;
+  storage: StorageKind;
+  content_type: string;
   updated_at: string;
   snippet: string;
 }
@@ -70,41 +90,63 @@ interface RawFileRow {
   size: number;
   seq: number;
   deleted: number;
+  storage: string;
+  content_type: string;
+  blob_key: string | null;
   updated_at: string;
   updated_by: string;
 }
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 const MAX_TOTAL_WS = 64;
 const MAX_WS_PER_TOKEN = 16;
+const IN_FLIGHT_BLOB_TTL_MS = 10 * 60 * 1000; // 10 min
+const GC_DELETING_TTL_MS = 60 * 1000; // 60 s
+
+function normStorage(s: string | undefined | null): StorageKind {
+  return s === "r2" ? "r2" : "inline";
+}
 
 function toFileRecord(row: RawFileRow): FileRecord {
+  const storage = normStorage(row.storage);
   return {
     path: row.path,
-    content: row.content,
+    content: storage === "r2" ? "" : row.content,
     hash: row.hash,
     size: row.size,
     seq: row.seq,
     deleted: row.deleted !== 0,
+    storage,
+    content_type: row.content_type || DEFAULT_TEXT_CONTENT_TYPE,
+    ...(row.blob_key ? { blob_key: row.blob_key } : {}),
     updated_at: row.updated_at,
     updated_by: row.updated_by,
   };
 }
 
 function toFileMeta(row: Omit<RawFileRow, "content" | "path_lower">): FileMeta {
+  const storage = normStorage(row.storage);
   return {
     path: row.path,
     hash: row.hash,
     size: row.size,
     seq: row.seq,
     deleted: row.deleted !== 0,
+    storage,
+    content_type: row.content_type || DEFAULT_TEXT_CONTENT_TYPE,
+    ...(row.blob_key ? { blob_key: row.blob_key } : {}),
     updated_at: row.updated_at,
     updated_by: row.updated_by,
   };
 }
 
+const MAX_IN_FLIGHT_BLOBS = 10_000;
+
 export class ClankerDriveDO extends DurableObject<Env> {
   private sql: SqlStorage;
+  private inFlightBlobs = new Map<string, Map<string, number>>();
+  private gcDeletingBlobs = new Map<string, number>();
+  private nextLeaseSeq = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -114,71 +156,189 @@ export class ClankerDriveDO extends DurableObject<Env> {
     });
   }
 
+  private hasR2(): boolean {
+    return Boolean(this.env.DRIVE_BUCKET);
+  }
+
+  private inlineMaxBytes(): number {
+    if (!this.hasR2()) return MAX_FILE_BYTES;
+    return parseEnvBytes(this.env.CLANKER_DRIVE_INLINE_MAX_BYTES, DEFAULT_INLINE_MAX_BYTES, 0, MAX_FILE_BYTES);
+  }
+
+  private maxFileBytes(): number {
+    if (!this.hasR2()) return MAX_FILE_BYTES;
+    return parseEnvBytes(this.env.CLANKER_DRIVE_MAX_FILE_BYTES, DEFAULT_MAX_FILE_BYTES, 1024, 500 * 1024 * 1024);
+  }
+
+  private pressureBytes(): number {
+    return parseEnvBytes(this.env.CLANKER_DRIVE_PRESSURE_BYTES, DEFAULT_PRESSURE_BYTES, 64 * 1024 * 1024);
+  }
+
+  private pruneBlobLocks(now = Date.now()): void {
+    for (const [k, leases] of this.inFlightBlobs) {
+      for (const [id, exp] of leases) {
+        if (exp <= now) leases.delete(id);
+      }
+      if (leases.size === 0) this.inFlightBlobs.delete(k);
+    }
+    for (const [k, exp] of this.gcDeletingBlobs) {
+      if (exp <= now) this.gcDeletingBlobs.delete(k);
+    }
+  }
+
+  private addInFlightLease(blobKey: string, nowMs: number): string {
+    this.pruneBlobLocks(nowMs);
+    if (!this.inFlightBlobs.has(blobKey) && this.inFlightBlobs.size >= MAX_IN_FLIGHT_BLOBS) {
+      const oldestKey = this.inFlightBlobs.keys().next().value;
+      if (oldestKey !== undefined) this.inFlightBlobs.delete(oldestKey);
+    }
+    const leaseId = String(++this.nextLeaseSeq);
+    let leases = this.inFlightBlobs.get(blobKey);
+    if (!leases) {
+      leases = new Map<string, number>();
+      this.inFlightBlobs.set(blobKey, leases);
+    }
+    leases.set(leaseId, nowMs + IN_FLIGHT_BLOB_TTL_MS);
+    return leaseId;
+  }
+
+  private removeInFlightLease(blobKey: string, leaseId?: string): void {
+    if (!leaseId) return;
+    const leases = this.inFlightBlobs.get(blobKey);
+    if (!leases) return;
+    leases.delete(leaseId);
+    if (leases.size === 0) this.inFlightBlobs.delete(blobKey);
+  }
+
+  private hasInFlightLease(blobKey: string): boolean {
+    const leases = this.inFlightBlobs.get(blobKey);
+    return Boolean(leases && leases.size > 0);
+  }
+
+  /** Acquire an in-flight lease for a blob (used by version offloading); fails if GC is deleting it. */
+  async acquireBlobLease(blobKey: string): Promise<{ ok: boolean; lease_id?: string }> {
+    const nowMs = Date.now();
+    this.pruneBlobLocks(nowMs);
+    if (this.gcDeletingBlobs.has(blobKey)) {
+      return { ok: false };
+    }
+    return { ok: true, lease_id: this.addInFlightLease(blobKey, nowMs) };
+  }
+
+  /** Release an in-flight blob lease (called on upload/offload error or completion). */
+  async releaseBlobLease(blobKey: string, leaseId: string): Promise<void> {
+    this.removeInFlightLease(blobKey, leaseId);
+  }
+
+  private isBlobReferenced(blobKey: string): boolean {
+    const row = this.sql
+      .exec(
+        `SELECT 1 FROM files WHERE blob_key = ?
+         UNION ALL
+         SELECT 1 FROM file_versions WHERE blob_key = ?
+         LIMIT 1`,
+        blobKey,
+        blobKey,
+      )
+      .toArray()[0];
+    return Boolean(row);
+  }
+
   private migrate(): void {
     // Cloudflare DO SQLite forbids PRAGMA user_version (SQLITE_AUTH); check meta read-only first
     // so cold-start reads do zero SQLite writes once initialized.
     const hasMeta = this.sql
       .exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'`)
       .toArray()[0];
+    let existingVersion = 0;
     if (hasMeta) {
       const verRow = this.sql
         .exec(`SELECT value FROM meta WHERE key = 'schema_version'`)
         .toArray()[0] as { value: string } | undefined;
-      if (verRow && Number(verRow.value) >= SCHEMA_VERSION) {
+      existingVersion = verRow ? Number(verRow.value) : 0;
+      if (existingVersion >= SCHEMA_VERSION) {
         return;
       }
     }
 
-    this.sql.exec(`
-      CREATE TABLE IF NOT EXISTS meta (
-        key   TEXT PRIMARY KEY,
-        value TEXT NOT NULL
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec(`
+        CREATE TABLE IF NOT EXISTS meta (
+          key   TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS files (
+          path         TEXT PRIMARY KEY,
+          path_lower   TEXT NOT NULL,
+          content      TEXT NOT NULL,
+          hash         TEXT NOT NULL,
+          size         INTEGER NOT NULL,
+          seq          INTEGER NOT NULL,
+          deleted      INTEGER NOT NULL DEFAULT 0,
+          storage      TEXT NOT NULL DEFAULT 'inline',
+          content_type TEXT NOT NULL DEFAULT 'text/plain; charset=utf-8',
+          blob_key     TEXT,
+          updated_at   TEXT NOT NULL,
+          updated_by   TEXT NOT NULL
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_files_path_lower_live
+          ON files(path_lower) WHERE deleted = 0;
+
+        CREATE INDEX IF NOT EXISTS idx_files_seq
+          ON files(seq);
+
+        CREATE TABLE IF NOT EXISTS file_versions (
+          seq          INTEGER PRIMARY KEY,
+          path         TEXT NOT NULL,
+          content      TEXT NOT NULL,
+          hash         TEXT NOT NULL,
+          size         INTEGER NOT NULL,
+          deleted      INTEGER NOT NULL,
+          storage      TEXT NOT NULL DEFAULT 'inline',
+          content_type TEXT NOT NULL DEFAULT 'text/plain; charset=utf-8',
+          blob_key     TEXT,
+          updated_at   TEXT NOT NULL,
+          updated_by   TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_file_versions_path_seq
+          ON file_versions(path, seq DESC);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
+          path,
+          content,
+          tokenize = 'porter unicode61'
+        );
+      `);
+
+      // Upgrade existing v1/v2 databases in place before creating blob_key indexes.
+      if (hasMeta && existingVersion > 0 && existingVersion < 3) {
+        this.sql.exec(`ALTER TABLE files ADD COLUMN storage TEXT NOT NULL DEFAULT 'inline'`);
+        this.sql.exec(`ALTER TABLE files ADD COLUMN content_type TEXT NOT NULL DEFAULT 'text/plain; charset=utf-8'`);
+        this.sql.exec(`ALTER TABLE files ADD COLUMN blob_key TEXT`);
+        this.sql.exec(`ALTER TABLE file_versions ADD COLUMN storage TEXT NOT NULL DEFAULT 'inline'`);
+        this.sql.exec(
+          `ALTER TABLE file_versions ADD COLUMN content_type TEXT NOT NULL DEFAULT 'text/plain; charset=utf-8'`,
+        );
+        this.sql.exec(`ALTER TABLE file_versions ADD COLUMN blob_key TEXT`);
+      }
+
+      this.sql.exec(`
+        CREATE INDEX IF NOT EXISTS idx_files_blob_key
+          ON files(blob_key) WHERE blob_key IS NOT NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_file_versions_blob_key
+          ON file_versions(blob_key) WHERE blob_key IS NOT NULL;
+      `);
+
+      this.sql.exec(`INSERT OR IGNORE INTO meta (key, value) VALUES ('seq', '0')`);
+      this.sql.exec(
+        `INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)`,
+        String(SCHEMA_VERSION),
       );
-
-      CREATE TABLE IF NOT EXISTS files (
-        path       TEXT PRIMARY KEY,
-        path_lower TEXT NOT NULL,
-        content    TEXT NOT NULL,
-        hash       TEXT NOT NULL,
-        size       INTEGER NOT NULL,
-        seq        INTEGER NOT NULL,
-        deleted    INTEGER NOT NULL DEFAULT 0,
-        updated_at TEXT NOT NULL,
-        updated_by TEXT NOT NULL
-      );
-
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_files_path_lower_live
-        ON files(path_lower) WHERE deleted = 0;
-
-      CREATE INDEX IF NOT EXISTS idx_files_seq
-        ON files(seq);
-
-      CREATE TABLE IF NOT EXISTS file_versions (
-        seq        INTEGER PRIMARY KEY,
-        path       TEXT NOT NULL,
-        content    TEXT NOT NULL,
-        hash       TEXT NOT NULL,
-        size       INTEGER NOT NULL,
-        deleted    INTEGER NOT NULL,
-        updated_at TEXT NOT NULL,
-        updated_by TEXT NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_file_versions_path_seq
-        ON file_versions(path, seq DESC);
-
-      CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
-        path,
-        content,
-        tokenize = 'porter unicode61'
-      );
-    `);
-
-    this.sql.exec(`INSERT OR IGNORE INTO meta (key, value) VALUES ('seq', '0')`);
-    this.sql.exec(
-      `INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)`,
-      String(SCHEMA_VERSION),
-    );
+    });
   }
 
   private currentSeq(): number {
@@ -386,7 +546,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
       const maxBytes = Math.min(16 * 1024 * 1024, Math.max(1024, Math.floor(opts.maxBytes ?? 4 * 1024 * 1024)));
 
       const cursor = this.sql.exec(
-        `SELECT path, path_lower, content, hash, size, seq, deleted, updated_at, updated_by
+        `SELECT path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
          FROM files
          WHERE seq > ?
          ORDER BY seq ASC
@@ -401,7 +561,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
 
       for (const raw of cursor) {
         const row = raw as unknown as RawFileRow;
-        const estBytes = row.size + row.path.length + 160;
+        const estBytes = (row.storage === "r2" ? 0 : row.size) + row.path.length + 220;
         if (changes.length >= limit || (changes.length > 0 && totalBytes + estBytes > maxBytes)) {
           hasMore = true;
           break;
@@ -427,7 +587,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
       const rows = prefix
         ? (this.sql
             .exec(
-              `SELECT path, hash, size, seq, deleted, updated_at, updated_by
+              `SELECT path, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
                FROM files
                WHERE deleted = 0 AND substr(path, 1, ?) = ?
                ORDER BY path ASC`,
@@ -437,7 +597,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
             .toArray() as unknown as Omit<RawFileRow, "content" | "path_lower">[])
         : (this.sql
             .exec(
-              `SELECT path, hash, size, seq, deleted, updated_at, updated_by
+              `SELECT path, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
                FROM files
                WHERE deleted = 0
                ORDER BY path ASC`,
@@ -457,7 +617,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
       const { path } = normalizePath(opts.path);
       const row = this.sql
         .exec(
-          `SELECT path, path_lower, content, hash, size, seq, deleted, updated_at, updated_by
+          `SELECT path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
            FROM files
            WHERE path = ? AND deleted = 0`,
           path,
@@ -493,7 +653,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
           const rows = prefix
             ? (this.sql
                 .exec(
-                  `SELECT f.path, f.seq, f.updated_at,
+                  `SELECT f.path, f.seq, f.size, f.storage, f.content_type, f.updated_at,
                           snippet(files_fts, 1, '[', ']', '…', 24) AS snippet
                    FROM files_fts
                    JOIN files f ON f.path = files_fts.path
@@ -508,7 +668,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
                 .toArray() as unknown as SearchHit[])
             : (this.sql
                 .exec(
-                  `SELECT f.path, f.seq, f.updated_at,
+                  `SELECT f.path, f.seq, f.size, f.storage, f.content_type, f.updated_at,
                           snippet(files_fts, 1, '[', ']', '…', 24) AS snippet
                    FROM files_fts
                    JOIN files f ON f.path = files_fts.path
@@ -520,7 +680,19 @@ export class ClankerDriveDO extends DurableObject<Env> {
                 )
                 .toArray() as unknown as SearchHit[]);
           if (rows.length > 0) {
-            return { query: q, mode: "fts" as const, hits: rows };
+            return {
+              query: q,
+              mode: "fts" as const,
+              hits: rows.map((r) => ({
+                path: r.path,
+                seq: r.seq,
+                size: r.size,
+                storage: normStorage(r.storage),
+                content_type: r.content_type || DEFAULT_TEXT_CONTENT_TYPE,
+                updated_at: r.updated_at,
+                snippet: r.snippet ?? "",
+              })),
+            };
           }
         } catch {
           // Fall through to substring search if FTS5 rejects the query.
@@ -530,7 +702,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
       const lowerQ = q.toLowerCase();
       const likeCursor = prefix
         ? this.sql.exec(
-            `SELECT path, seq, updated_at,
+            `SELECT path, seq, size, storage, content_type, updated_at,
                     instr(lower(content), ?) AS match_pos,
                     length(content) AS content_len,
                     substr(content, CASE WHEN instr(lower(content), ?) > 60 THEN instr(lower(content), ?) - 60 ELSE 1 END, 220) AS snippet_raw
@@ -550,7 +722,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
             limit,
           )
         : this.sql.exec(
-            `SELECT path, seq, updated_at,
+            `SELECT path, seq, size, storage, content_type, updated_at,
                     instr(lower(content), ?) AS match_pos,
                     length(content) AS content_len,
                     substr(content, CASE WHEN instr(lower(content), ?) > 60 THEN instr(lower(content), ?) - 60 ELSE 1 END, 220) AS snippet_raw
@@ -572,6 +744,9 @@ export class ClankerDriveDO extends DurableObject<Env> {
         const r = raw as unknown as {
           path: string;
           seq: number;
+          size: number;
+          storage: string;
+          content_type: string;
           updated_at: string;
           match_pos: number;
           content_len: number;
@@ -585,7 +760,15 @@ export class ClankerDriveDO extends DurableObject<Env> {
         } else {
           snippet = clean.slice(0, 140);
         }
-        hits.push({ path: r.path, seq: r.seq, updated_at: r.updated_at, snippet });
+        hits.push({
+          path: r.path,
+          seq: r.seq,
+          size: r.size,
+          storage: normStorage(r.storage),
+          content_type: r.content_type || DEFAULT_TEXT_CONTENT_TYPE,
+          updated_at: r.updated_at,
+          snippet,
+        });
       }
 
       return { query: q, mode: "like" as const, hits };
@@ -601,7 +784,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
       if (opts.seq !== undefined) {
         const row = this.sql
           .exec(
-            `SELECT path, '' AS path_lower, content, hash, size, seq, deleted, updated_at, updated_by
+            `SELECT path, '' AS path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
              FROM file_versions
              WHERE path = ? AND seq = ?`,
             path,
@@ -616,7 +799,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
 
       const rows = this.sql
         .exec(
-          `SELECT seq, hash, size, deleted, updated_at, updated_by
+          `SELECT seq, hash, size, deleted, storage, content_type, blob_key, updated_at, updated_by
            FROM file_versions
            WHERE path = ?
            ORDER BY seq DESC
@@ -628,6 +811,9 @@ export class ClankerDriveDO extends DurableObject<Env> {
         hash: string;
         size: number;
         deleted: number;
+        storage: string;
+        content_type: string;
+        blob_key: string | null;
         updated_at: string;
         updated_by: string;
       }[];
@@ -643,6 +829,9 @@ export class ClankerDriveDO extends DurableObject<Env> {
           hash: r.hash,
           size: r.size,
           deleted: r.deleted !== 0,
+          storage: normStorage(r.storage),
+          content_type: r.content_type || DEFAULT_TEXT_CONTENT_TYPE,
+          ...(r.blob_key ? { blob_key: r.blob_key } : {}),
           updated_at: r.updated_at,
           updated_by: r.updated_by,
         })),
@@ -653,12 +842,18 @@ export class ClankerDriveDO extends DurableObject<Env> {
   async health(): Promise<
     DoResult<{
       live_files: number;
+      inline_files: number;
+      r2_files: number;
       tombstones: number;
       latest_seq: number;
       total_bytes: number;
       versions_count: number;
       versions_bytes: number;
       connected_clients: number;
+      blob_storage: boolean;
+      inline_max_bytes: number;
+      max_file_bytes: number;
+      db_size_bytes: number;
     }>
   > {
     return this.runResult(() => {
@@ -666,11 +861,19 @@ export class ClankerDriveDO extends DurableObject<Env> {
         .exec(
           `SELECT
              COALESCE(SUM(CASE WHEN deleted = 0 THEN 1 ELSE 0 END), 0) AS live_files,
+             COALESCE(SUM(CASE WHEN deleted = 0 AND storage != 'r2' THEN 1 ELSE 0 END), 0) AS inline_files,
+             COALESCE(SUM(CASE WHEN deleted = 0 AND storage = 'r2' THEN 1 ELSE 0 END), 0) AS r2_files,
              COALESCE(SUM(CASE WHEN deleted = 1 THEN 1 ELSE 0 END), 0) AS tombstones,
              COALESCE(SUM(CASE WHEN deleted = 0 THEN size ELSE 0 END), 0) AS total_bytes
            FROM files`,
         )
-        .toArray()[0] as { live_files: number; tombstones: number; total_bytes: number };
+        .toArray()[0] as {
+        live_files: number;
+        inline_files: number;
+        r2_files: number;
+        tombstones: number;
+        total_bytes: number;
+      };
 
       const versionStats = this.sql
         .exec(
@@ -680,12 +883,18 @@ export class ClankerDriveDO extends DurableObject<Env> {
 
       return {
         live_files: fileStats.live_files,
+        inline_files: fileStats.inline_files,
+        r2_files: fileStats.r2_files,
         tombstones: fileStats.tombstones,
         latest_seq: this.currentSeq(),
         total_bytes: fileStats.total_bytes,
         versions_count: versionStats.versions_count,
         versions_bytes: versionStats.versions_bytes,
         connected_clients: this.ctx.getWebSockets().length,
+        blob_storage: this.hasR2(),
+        inline_max_bytes: this.inlineMaxBytes(),
+        max_file_bytes: this.maxFileBytes(),
+        db_size_bytes: this.sql.databaseSize,
       };
     });
   }
@@ -697,15 +906,17 @@ export class ClankerDriveDO extends DurableObject<Env> {
   async putFile(opts: {
     path: string;
     content: string;
+    contentType?: string;
     baseSeq?: number;
     force?: boolean;
     actor: string;
   }): Promise<DoResult<FileRecord & { unchanged?: boolean }>> {
     let normalized: { path: string; pathLower: string };
     let validated: { content: string; size: number };
+    const maxAllowed = this.hasR2() ? this.maxFileBytes() : MAX_FILE_BYTES;
     try {
       normalized = normalizePath(opts.path);
-      validated = validateContent(opts.content);
+      validated = validateContent(opts.content, maxAllowed);
     } catch (err) {
       if (err instanceof DriveError) {
         return { ok: false, status: err.status, code: err.code, message: err.message, details: err.details };
@@ -713,6 +924,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
       throw err;
     }
 
+    const contentType = sanitizeContentType(opts.contentType, DEFAULT_TEXT_CONTENT_TYPE);
     const hash = await sha256Hex(validated.content);
     const now = new Date().toISOString();
 
@@ -725,7 +937,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
         // Check case-insensitive collision among live files.
         const liveLower = this.sql
           .exec(
-            `SELECT path, path_lower, content, hash, size, seq, deleted, updated_at, updated_by
+            `SELECT path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
              FROM files
              WHERE path_lower = ? AND deleted = 0
              LIMIT 1`,
@@ -747,7 +959,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
 
         const existing = this.sql
           .exec(
-            `SELECT path, path_lower, content, hash, size, seq, deleted, updated_at, updated_by
+            `SELECT path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
              FROM files
              WHERE path = ?`,
             path,
@@ -758,7 +970,6 @@ export class ClankerDriveDO extends DurableObject<Env> {
         if (checkSeq) {
           const baseSeq = opts.baseSeq!;
           if (baseSeq === 0) {
-            // base_seq = 0 expects absent OR currently tombstoned.
             if (existing && existing.deleted === 0) {
               if (existing.hash === hash) {
                 return { ...toFileRecord(existing), unchanged: true };
@@ -792,31 +1003,45 @@ export class ClankerDriveDO extends DurableObject<Env> {
           }
         }
         if (existing && existing.deleted === 0 && existing.hash === hash) {
-          // Idempotent write: identical content already live (regardless of base_seq).
           return { ...toFileRecord(existing), unchanged: true };
+        }
+
+        // Spill to R2 if R2 is bound and content exceeds inline cap or DO is under storage pressure.
+        if (this.hasR2() && (size > this.inlineMaxBytes() || this.sql.databaseSize >= this.pressureBytes())) {
+          throw new DriveError(0, "spill_to_r2", "content should be stored in R2", {
+            path,
+            hash,
+            size,
+            content,
+            content_type: contentType,
+            base_seq: opts.baseSeq,
+            force: opts.force === true,
+          });
         }
 
         const seq = this.nextSeq();
         this.sql.exec(
-          `INSERT OR REPLACE INTO files (path, path_lower, content, hash, size, seq, deleted, updated_at, updated_by)
-           VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+          `INSERT OR REPLACE INTO files (path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by)
+           VALUES (?, ?, ?, ?, ?, ?, 0, 'inline', ?, NULL, ?, ?)`,
           path,
           pathLower,
           content,
           hash,
           size,
           seq,
+          contentType,
           now,
           opts.actor,
         );
         this.sql.exec(
-          `INSERT INTO file_versions (seq, path, content, hash, size, deleted, updated_at, updated_by)
-           VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+          `INSERT INTO file_versions (seq, path, content, hash, size, deleted, storage, content_type, blob_key, updated_at, updated_by)
+           VALUES (?, ?, ?, ?, ?, 0, 'inline', ?, NULL, ?, ?)`,
           seq,
           path,
           content,
           hash,
           size,
+          contentType,
           now,
           opts.actor,
         );
@@ -839,12 +1064,298 @@ export class ClankerDriveDO extends DurableObject<Env> {
           size,
           seq,
           deleted: false,
+          storage: "inline" as const,
+          content_type: contentType,
           updated_at: now,
           updated_by: opts.actor,
         };
       }),
     );
 
+    if (res.ok && notify) {
+      await this.broadcastChanges([notify]);
+    }
+    return res;
+  }
+
+  /** Pre-check collisions, base_seq, and R2 dedup eligibility before streaming bytes to R2. */
+  async preflightBlobPut(opts: {
+    path: string;
+    hash: string;
+    size: number;
+    baseSeq?: number;
+    force?: boolean;
+    registerInFlight?: boolean;
+  }): Promise<
+    DoResult<
+      | { status: "unchanged"; file: FileRecord }
+      | { status: "proceed"; path: string; blob_key: string; blob_referenced: boolean; lease_id?: string }
+    >
+  > {
+    return this.runResult(() => {
+      const { path, pathLower } = normalizePath(opts.path);
+      if (!isValidSha256Hex(opts.hash)) {
+        throw new DriveError(400, "invalid_hash", "hash must be a 64-character hex SHA-256");
+      }
+      const hash = opts.hash.toLowerCase();
+      if (!Number.isSafeInteger(opts.size) || opts.size < 0 || opts.size > this.maxFileBytes()) {
+        throw new DriveError(413, "file_too_large", `file exceeds ${this.maxFileBytes()} bytes`, {
+          size: opts.size,
+          max_bytes: this.maxFileBytes(),
+        });
+      }
+      const blobKey = `blobs/${hash}`;
+      const nowMs = Date.now();
+      this.pruneBlobLocks(nowMs);
+      if (this.gcDeletingBlobs.has(blobKey)) {
+        throw new DriveError(503, "retry_later", "blob is currently undergoing garbage collection; retry shortly");
+      }
+
+      const liveLower = this.sql
+        .exec(
+          `SELECT path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
+           FROM files
+           WHERE path_lower = ? AND deleted = 0
+           LIMIT 1`,
+          pathLower,
+        )
+        .toArray()[0] as unknown as RawFileRow | undefined;
+
+      if (liveLower && liveLower.path !== path) {
+        throw new DriveError(
+          409,
+          "case_conflict",
+          `a live file with different casing already exists at '${liveLower.path}'`,
+          { existing_path: liveLower.path, current: toFileRecord(liveLower) },
+        );
+      }
+
+      this.assertNoPrefixCollision(pathLower);
+
+      const existing = this.sql
+        .exec(
+          `SELECT path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
+           FROM files
+           WHERE path = ?`,
+          path,
+        )
+        .toArray()[0] as unknown as RawFileRow | undefined;
+
+      const checkSeq = !opts.force && opts.baseSeq !== undefined;
+      if (checkSeq) {
+        const baseSeq = opts.baseSeq!;
+        if (baseSeq === 0) {
+          if (existing && existing.deleted === 0) {
+            if (existing.hash === hash) {
+              return { status: "unchanged" as const, file: toFileRecord(existing) };
+            }
+            throw new DriveError(409, "conflict", `file '${path}' already exists at seq ${existing.seq}`, {
+              current: toFileRecord(existing),
+            });
+          }
+        } else {
+          if (!existing) {
+            throw new DriveError(409, "conflict", `file '${path}' does not exist (expected seq ${baseSeq})`, {
+              current: null,
+            });
+          }
+          if (existing.deleted !== 0) {
+            throw new DriveError(409, "conflict", `file '${path}' was deleted at seq ${existing.seq}`, {
+              current: toFileRecord(existing),
+            });
+          }
+          if (existing.seq !== baseSeq) {
+            if (existing.hash === hash) {
+              return { status: "unchanged" as const, file: toFileRecord(existing) };
+            }
+            throw new DriveError(
+              409,
+              "conflict",
+              `file '${path}' changed (expected seq ${baseSeq}, current seq ${existing.seq})`,
+              { current: toFileRecord(existing) },
+            );
+          }
+        }
+      }
+      if (existing && existing.deleted === 0 && existing.hash === hash) {
+        return { status: "unchanged" as const, file: toFileRecord(existing) };
+      }
+
+      const leaseId = opts.registerInFlight === false ? undefined : this.addInFlightLease(blobKey, nowMs);
+      return {
+        status: "proceed" as const,
+        path,
+        blob_key: blobKey,
+        blob_referenced: this.isBlobReferenced(blobKey),
+        ...(leaseId ? { lease_id: leaseId } : {}),
+      };
+    });
+  }
+
+  /** Atomically commit an R2-backed file after the blob has been verified in R2. */
+  async commitBlobFile(opts: {
+    path: string;
+    hash: string;
+    size: number;
+    contentType?: string;
+    blobKey: string;
+    baseSeq?: number;
+    force?: boolean;
+    dedupSkippedPut?: boolean;
+    leaseId?: string;
+    actor: string;
+  }): Promise<DoResult<FileRecord & { unchanged?: boolean }>> {
+    const now = new Date().toISOString();
+    let notify: ChangeNotify | null = null;
+    const hash = opts.hash.toLowerCase();
+    const blobKey = opts.blobKey;
+
+    const res = this.runResult(() =>
+      this.ctx.storage.transactionSync(() => {
+        const { path, pathLower } = normalizePath(opts.path);
+        if (!isValidSha256Hex(hash) || blobKey !== `blobs/${hash}`) {
+          throw new DriveError(400, "invalid_hash", "invalid blob hash or key");
+        }
+        if (!Number.isSafeInteger(opts.size) || opts.size < 0 || opts.size > this.maxFileBytes()) {
+          throw new DriveError(413, "file_too_large", `file exceeds ${this.maxFileBytes()} bytes`);
+        }
+        const contentType = sanitizeContentType(opts.contentType, DEFAULT_BINARY_CONTENT_TYPE);
+
+        const liveLower = this.sql
+          .exec(
+            `SELECT path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
+             FROM files
+             WHERE path_lower = ? AND deleted = 0
+             LIMIT 1`,
+            pathLower,
+          )
+          .toArray()[0] as unknown as RawFileRow | undefined;
+
+        if (liveLower && liveLower.path !== path) {
+          throw new DriveError(
+            409,
+            "case_conflict",
+            `a live file with different casing already exists at '${liveLower.path}'`,
+            { existing_path: liveLower.path, current: toFileRecord(liveLower) },
+          );
+        }
+
+        this.assertNoPrefixCollision(pathLower);
+
+        const existing = this.sql
+          .exec(
+            `SELECT path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
+             FROM files
+             WHERE path = ?`,
+            path,
+          )
+          .toArray()[0] as unknown as RawFileRow | undefined;
+
+        const checkSeq = !opts.force && opts.baseSeq !== undefined;
+        if (checkSeq) {
+          const baseSeq = opts.baseSeq!;
+          if (baseSeq === 0) {
+            if (existing && existing.deleted === 0) {
+              if (existing.hash === hash) {
+                return { ...toFileRecord(existing), unchanged: true };
+              }
+              throw new DriveError(409, "conflict", `file '${path}' already exists at seq ${existing.seq}`, {
+                current: toFileRecord(existing),
+              });
+            }
+          } else {
+            if (!existing) {
+              throw new DriveError(409, "conflict", `file '${path}' does not exist (expected seq ${baseSeq})`, {
+                current: null,
+              });
+            }
+            if (existing.deleted !== 0) {
+              throw new DriveError(409, "conflict", `file '${path}' was deleted at seq ${existing.seq}`, {
+                current: toFileRecord(existing),
+              });
+            }
+            if (existing.seq !== baseSeq) {
+              if (existing.hash === hash) {
+                return { ...toFileRecord(existing), unchanged: true };
+              }
+              throw new DriveError(
+                409,
+                "conflict",
+                `file '${path}' changed (expected seq ${baseSeq}, current seq ${existing.seq})`,
+                { current: toFileRecord(existing) },
+              );
+            }
+          }
+        }
+        if (existing && existing.deleted === 0 && existing.hash === hash) {
+          return { ...toFileRecord(existing), unchanged: true };
+        }
+
+        this.pruneBlobLocks();
+        if (this.gcDeletingBlobs.has(blobKey)) {
+          throw new DriveError(503, "retry_later", "blob is currently undergoing garbage collection; retry shortly");
+        }
+
+        // If the Worker skipped R2.put via dedup, re-verify the blob is still referenced inside the txn.
+        if (opts.dedupSkippedPut && !this.isBlobReferenced(blobKey)) {
+          throw new DriveError(404, "blob_missing", "blob is no longer referenced; upload required");
+        }
+
+        const seq = this.nextSeq();
+        this.sql.exec(
+          `INSERT OR REPLACE INTO files (path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by)
+           VALUES (?, ?, '', ?, ?, ?, 0, 'r2', ?, ?, ?, ?)`,
+          path,
+          pathLower,
+          hash,
+          opts.size,
+          seq,
+          contentType,
+          blobKey,
+          now,
+          opts.actor,
+        );
+        this.sql.exec(
+          `INSERT INTO file_versions (seq, path, content, hash, size, deleted, storage, content_type, blob_key, updated_at, updated_by)
+           VALUES (?, ?, '', ?, ?, 0, 'r2', ?, ?, ?, ?)`,
+          seq,
+          path,
+          hash,
+          opts.size,
+          contentType,
+          blobKey,
+          now,
+          opts.actor,
+        );
+        this.setFts(path, "");
+
+        notify = {
+          type: "change",
+          seq,
+          path,
+          hash,
+          deleted: false,
+          updated_at: now,
+          updated_by: opts.actor,
+        };
+
+        return {
+          path,
+          content: "",
+          hash,
+          size: opts.size,
+          seq,
+          deleted: false,
+          storage: "r2" as const,
+          content_type: contentType,
+          blob_key: blobKey,
+          updated_at: now,
+          updated_by: opts.actor,
+        };
+      }),
+    );
+
+    this.removeInFlightLease(blobKey, opts.leaseId);
     if (res.ok && notify) {
       await this.broadcastChanges([notify]);
     }
@@ -876,7 +1387,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
 
     const existing = this.sql
       .exec(
-        `SELECT path, path_lower, content, hash, size, seq, deleted, updated_at, updated_by
+        `SELECT path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
          FROM files
          WHERE path = ? AND deleted = 0`,
         normalized.path,
@@ -885,6 +1396,14 @@ export class ClankerDriveDO extends DurableObject<Env> {
 
     if (!existing) {
       return { ok: false, status: 404, code: "not_found", message: `file '${normalized.path}' not found` };
+    }
+    if (existing.storage === "r2") {
+      return {
+        ok: false,
+        status: 400,
+        code: "not_patchable",
+        message: "patch is only supported for inline UTF-8 text files; use write or sync for binary or large files",
+      };
     }
     if (opts.baseSeq !== undefined && existing.seq !== opts.baseSeq) {
       return {
@@ -915,6 +1434,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
     return this.putFile({
       path: normalized.path,
       content: nextContent,
+      contentType: existing.content_type,
       baseSeq: existing.seq,
       actor: opts.actor,
     });
@@ -934,7 +1454,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
         const { path, pathLower } = normalizePath(opts.path);
         const existing = this.sql
           .exec(
-            `SELECT path, path_lower, content, hash, size, seq, deleted, updated_at, updated_by
+            `SELECT path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
              FROM files
              WHERE path = ?`,
             path,
@@ -961,19 +1481,21 @@ export class ClankerDriveDO extends DurableObject<Env> {
 
         const seq = this.nextSeq();
         this.sql.exec(
-          `INSERT OR REPLACE INTO files (path, path_lower, content, hash, size, seq, deleted, updated_at, updated_by)
-           VALUES (?, ?, '', '', 0, ?, 1, ?, ?)`,
+          `INSERT OR REPLACE INTO files (path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by)
+           VALUES (?, ?, '', '', 0, ?, 1, 'inline', ?, NULL, ?, ?)`,
           path,
           pathLower,
           seq,
+          DEFAULT_TEXT_CONTENT_TYPE,
           now,
           opts.actor,
         );
         this.sql.exec(
-          `INSERT INTO file_versions (seq, path, content, hash, size, deleted, updated_at, updated_by)
-           VALUES (?, ?, '', '', 0, 1, ?, ?)`,
+          `INSERT INTO file_versions (seq, path, content, hash, size, deleted, storage, content_type, blob_key, updated_at, updated_by)
+           VALUES (?, ?, '', '', 0, 1, 'inline', ?, NULL, ?, ?)`,
           seq,
           path,
+          DEFAULT_TEXT_CONTENT_TYPE,
           now,
           opts.actor,
         );
@@ -1015,7 +1537,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
 
         const existing = this.sql
           .exec(
-            `SELECT path, path_lower, content, hash, size, seq, deleted, updated_at, updated_by
+            `SELECT path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
              FROM files
              WHERE path = ? AND deleted = 0`,
             src.path,
@@ -1039,10 +1561,9 @@ export class ClankerDriveDO extends DurableObject<Env> {
           return { from: src.path, to: dst.path, file: toFileRecord(existing) };
         }
 
-        // Check destination live collision (excluding src itself for case-only rename).
         const destLive = this.sql
           .exec(
-            `SELECT path, path_lower, content, hash, size, seq, deleted, updated_at, updated_by
+            `SELECT path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
              FROM files
              WHERE path_lower = ? AND deleted = 0 AND path != ?
              LIMIT 1`,
@@ -1062,50 +1583,60 @@ export class ClankerDriveDO extends DurableObject<Env> {
         // 1. Tombstone source path (seq1).
         const seq1 = this.nextSeq();
         this.sql.exec(
-          `INSERT OR REPLACE INTO files (path, path_lower, content, hash, size, seq, deleted, updated_at, updated_by)
-           VALUES (?, ?, '', '', 0, ?, 1, ?, ?)`,
+          `INSERT OR REPLACE INTO files (path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by)
+           VALUES (?, ?, '', '', 0, ?, 1, 'inline', ?, NULL, ?, ?)`,
           src.path,
           src.pathLower,
           seq1,
+          DEFAULT_TEXT_CONTENT_TYPE,
           now,
           opts.actor,
         );
         this.sql.exec(
-          `INSERT INTO file_versions (seq, path, content, hash, size, deleted, updated_at, updated_by)
-           VALUES (?, ?, '', '', 0, 1, ?, ?)`,
+          `INSERT INTO file_versions (seq, path, content, hash, size, deleted, storage, content_type, blob_key, updated_at, updated_by)
+           VALUES (?, ?, '', '', 0, 1, 'inline', ?, NULL, ?, ?)`,
           seq1,
           src.path,
+          DEFAULT_TEXT_CONTENT_TYPE,
           now,
           opts.actor,
         );
         this.setFts(src.path, null);
 
-        // 2. Write destination path (seq2).
+        // 2. Write destination path (seq2), preserving storage/content_type/blob_key (0 R2 ops).
+        const storage = normStorage(existing.storage);
+        const contentType = existing.content_type || DEFAULT_TEXT_CONTENT_TYPE;
         const seq2 = this.nextSeq();
         this.sql.exec(
-          `INSERT OR REPLACE INTO files (path, path_lower, content, hash, size, seq, deleted, updated_at, updated_by)
-           VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+          `INSERT OR REPLACE INTO files (path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by)
+           VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
           dst.path,
           dst.pathLower,
-          existing.content,
+          storage === "r2" ? "" : existing.content,
           existing.hash,
           existing.size,
           seq2,
+          storage,
+          contentType,
+          existing.blob_key,
           now,
           opts.actor,
         );
         this.sql.exec(
-          `INSERT INTO file_versions (seq, path, content, hash, size, deleted, updated_at, updated_by)
-           VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+          `INSERT INTO file_versions (seq, path, content, hash, size, deleted, storage, content_type, blob_key, updated_at, updated_by)
+           VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
           seq2,
           dst.path,
-          existing.content,
+          storage === "r2" ? "" : existing.content,
           existing.hash,
           existing.size,
+          storage,
+          contentType,
+          existing.blob_key,
           now,
           opts.actor,
         );
-        this.setFts(dst.path, existing.content);
+        this.setFts(dst.path, storage === "inline" ? existing.content : "");
 
         notifications.push(
           {
@@ -1133,11 +1664,14 @@ export class ClankerDriveDO extends DurableObject<Env> {
           to: dst.path,
           file: {
             path: dst.path,
-            content: existing.content,
+            content: storage === "r2" ? "" : existing.content,
             hash: existing.hash,
             size: existing.size,
             seq: seq2,
             deleted: false,
+            storage,
+            content_type: contentType,
+            ...(existing.blob_key ? { blob_key: existing.blob_key } : {}),
             updated_at: now,
             updated_by: opts.actor,
           },
@@ -1149,6 +1683,203 @@ export class ClankerDriveDO extends DurableObject<Env> {
       await this.broadcastChanges(notifications);
     }
     return res;
+  }
+
+  /** Restore a historical version (inline or R2) server-side with full path/case invariant checks. */
+  async restoreFile(opts: {
+    path: string;
+    seq: number;
+    actor: string;
+  }): Promise<DoResult<FileRecord>> {
+    const now = new Date().toISOString();
+    let notify: ChangeNotify | null = null;
+
+    const res = this.runResult(() =>
+      this.ctx.storage.transactionSync(() => {
+        const { path, pathLower } = normalizePath(opts.path);
+        const ver = this.sql
+          .exec(
+            `SELECT path, '' AS path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
+             FROM file_versions
+             WHERE path = ? AND seq = ?`,
+            path,
+            opts.seq,
+          )
+          .toArray()[0] as unknown as RawFileRow | undefined;
+
+        if (!ver) {
+          throw new DriveError(404, "not_found", `version seq=${opts.seq} for '${path}' not found`);
+        }
+        if (ver.deleted !== 0) {
+          throw new DriveError(400, "version_deleted", `seq ${opts.seq} is a delete tombstone; pick an earlier non-deleted seq`);
+        }
+
+        const liveLower = this.sql
+          .exec(
+            `SELECT path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
+             FROM files
+             WHERE path_lower = ? AND deleted = 0
+             LIMIT 1`,
+            pathLower,
+          )
+          .toArray()[0] as unknown as RawFileRow | undefined;
+
+        if (liveLower && liveLower.path !== path) {
+          throw new DriveError(
+            409,
+            "case_conflict",
+            `a live file with different casing already exists at '${liveLower.path}'`,
+            { existing_path: liveLower.path, current: toFileRecord(liveLower) },
+          );
+        }
+
+        this.assertNoPrefixCollision(pathLower);
+
+        const storage = normStorage(ver.storage);
+        const contentType = ver.content_type || DEFAULT_TEXT_CONTENT_TYPE;
+        const content = storage === "r2" ? "" : ver.content;
+        const newSeq = this.nextSeq();
+
+        this.sql.exec(
+          `INSERT OR REPLACE INTO files (path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by)
+           VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+          path,
+          pathLower,
+          content,
+          ver.hash,
+          ver.size,
+          newSeq,
+          storage,
+          contentType,
+          ver.blob_key,
+          now,
+          opts.actor,
+        );
+        this.sql.exec(
+          `INSERT INTO file_versions (seq, path, content, hash, size, deleted, storage, content_type, blob_key, updated_at, updated_by)
+           VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+          newSeq,
+          path,
+          content,
+          ver.hash,
+          ver.size,
+          storage,
+          contentType,
+          ver.blob_key,
+          now,
+          opts.actor,
+        );
+        this.setFts(path, storage === "inline" ? content : "");
+
+        notify = {
+          type: "change",
+          seq: newSeq,
+          path,
+          hash: ver.hash,
+          deleted: false,
+          updated_at: now,
+          updated_by: opts.actor,
+        };
+
+        return {
+          path,
+          content,
+          hash: ver.hash,
+          size: ver.size,
+          seq: newSeq,
+          deleted: false,
+          storage,
+          content_type: contentType,
+          ...(ver.blob_key ? { blob_key: ver.blob_key } : {}),
+          updated_at: now,
+          updated_by: opts.actor,
+        };
+      }),
+    );
+
+    if (res.ok && notify) {
+      await this.broadcastChanges([notify]);
+    }
+    return res;
+  }
+
+  /** Mark unreferenced candidate blob keys as GC-deleting so uploads cannot race R2.delete(). */
+  async beginBlobGc(candidateKeys: string[]): Promise<{ keys: string[] }> {
+    const nowMs = Date.now();
+    this.pruneBlobLocks(nowMs);
+    const toDelete: string[] = [];
+    for (const key of candidateKeys) {
+      if (this.hasInFlightLease(key)) continue;
+      if (this.isBlobReferenced(key)) continue;
+      this.gcDeletingBlobs.set(key, nowMs + GC_DELETING_TTL_MS);
+      toDelete.push(key);
+    }
+    return { keys: toDelete };
+  }
+
+  /** Clear GC-deleting markers after R2.delete() completes. */
+  async finishBlobGc(keys: string[]): Promise<void> {
+    for (const key of keys) {
+      this.gcDeletingBlobs.delete(key);
+    }
+  }
+
+  /** List old inline file_versions (> minBytes, non-latest) eligible for R2 offload under DO pressure. */
+  async listOffloadableVersions(opts?: {
+    minDbSizeBytes?: number;
+    minBytes?: number;
+    limit?: number;
+    maxBytes?: number;
+  }): Promise<{
+    db_size_bytes: number;
+    versions: { seq: number; path: string; content: string; hash: string; size: number; content_type: string }[];
+  }> {
+    const dbSize = this.sql.databaseSize;
+    if (opts?.minDbSizeBytes !== undefined && dbSize < opts.minDbSizeBytes) {
+      return { db_size_bytes: dbSize, versions: [] };
+    }
+    const minBytes = opts?.minBytes ?? 32 * 1024;
+    const limit = Math.min(100, Math.max(1, opts?.limit ?? 50));
+    const maxBytes = opts?.maxBytes ?? 4 * 1024 * 1024;
+    const cursor = this.sql.exec(
+      `SELECT fv.seq, fv.path, fv.content, fv.hash, fv.size, fv.content_type
+       FROM file_versions fv
+       LEFT JOIN files f ON f.path = fv.path AND f.seq = fv.seq
+       WHERE fv.storage = 'inline' AND fv.deleted = 0 AND fv.size >= ? AND f.path IS NULL
+       ORDER BY fv.seq ASC
+       LIMIT ?`,
+      minBytes,
+      limit,
+    );
+    const versions: { seq: number; path: string; content: string; hash: string; size: number; content_type: string }[] = [];
+    let totalBytes = 0;
+    for (const raw of cursor) {
+      const row = raw as unknown as {
+        seq: number;
+        path: string;
+        content: string;
+        hash: string;
+        size: number;
+        content_type: string;
+      };
+      if (versions.length > 0 && totalBytes + row.size > maxBytes) {
+        break;
+      }
+      versions.push(row);
+      totalBytes += row.size;
+    }
+    return { db_size_bytes: dbSize, versions };
+  }
+
+  /** Update an offloaded file_versions row to point to its R2 blob and drop inline content. */
+  async markVersionOffloaded(seq: number, blobKey: string): Promise<void> {
+    this.sql.exec(
+      `UPDATE file_versions
+       SET content = '', storage = 'r2', blob_key = ?
+       WHERE seq = ? AND storage = 'inline'`,
+      blobKey,
+      seq,
+    );
   }
 
   /** Prune file_versions older than maxAgeDays while always keeping at least minKeepPerPath per path. */
@@ -1189,14 +1920,14 @@ export class ClankerDriveDO extends DurableObject<Env> {
     const maxBytes = Math.min(16 * 1024 * 1024, Math.max(64 * 1024, Math.floor(opts?.maxBytes ?? 8 * 1024 * 1024)));
     const cursor = afterPath
       ? this.sql.exec(
-          `SELECT path, content, hash, size, seq, updated_at, updated_by
+          `SELECT path, content, hash, size, seq, storage, content_type, blob_key, updated_at, updated_by
            FROM files
            WHERE deleted = 0 AND path > ?
            ORDER BY path ASC`,
           afterPath,
         )
       : this.sql.exec(
-          `SELECT path, content, hash, size, seq, updated_at, updated_by
+          `SELECT path, content, hash, size, seq, storage, content_type, blob_key, updated_at, updated_by
            FROM files
            WHERE deleted = 0
            ORDER BY path ASC`,
