@@ -87,11 +87,15 @@ func DefaultSyncDir() string {
 	return filepath.Join(homeDir(), "clanker-drive")
 }
 
-func SkillPath() string {
+func SkillDir() string {
 	if d := os.Getenv("CLANKER_DRIVE_SKILL_DIR"); d != "" {
-		return filepath.Join(ExpandHome(d), "SKILL.md")
+		return ExpandHome(d)
 	}
-	return filepath.Join(homeDir(), ".agents", "skills", "clanker-drive", "SKILL.md")
+	return filepath.Join(homeDir(), ".agents", "skills", "clanker-drive")
+}
+
+func SkillPath() string {
+	return filepath.Join(SkillDir(), "SKILL.md")
 }
 
 func SanitizeDevice(s string) string {

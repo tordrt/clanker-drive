@@ -181,6 +181,8 @@ test("full Worker + SQLite DO + Go CLI + 2-daemon live sync E2E", async (t) => {
     "ps1 error must single-quote env vars",
   );
   assert.ok(ps1Text.includes("-MaximumRedirection 0"), "ps1 must disable redirects");
+  assert.ok(ps1Text.includes(".agents\\skills\\clanker-drive"), "ps1 must install into clanker-drive skill dir");
+  assert.ok(ps1Text.includes("'SKILL.md'") && ps1Text.includes("'CLI.md'") && ps1Text.includes("'HYGIENE.md'"), "ps1 must install all skill files");
   if (fs.existsSync(path.join(ROOT, "dist", "bin", "clanker-drive-windows-amd64.exe"))) {
     const winBin = await fetch(`${baseUrl}/bin/windows-amd64`, {
       headers: { Authorization: `Bearer ${RO_TOKEN}` },
@@ -208,11 +210,91 @@ test("full Worker + SQLite DO + Go CLI + 2-daemon live sync E2E", async (t) => {
     encoding: "utf8",
   });
   assert.ok(fs.existsSync(path.join(installHome, ".local", "bin", "clanker-drive")));
-  assert.ok(fs.existsSync(path.join(installHome, ".agents", "skills", "clanker-drive", "SKILL.md")));
+  const installedSkillDir = path.join(installHome, ".agents", "skills", "clanker-drive");
+  assert.ok(fs.existsSync(path.join(installedSkillDir, "SKILL.md")));
+  assert.ok(fs.existsSync(path.join(installedSkillDir, "CLI.md")));
+  assert.ok(fs.existsSync(path.join(installedSkillDir, "HYGIENE.md")));
+  assert.equal(
+    fs.readFileSync(path.join(installedSkillDir, "SKILL.md"), "utf8"),
+    fs.readFileSync(path.join(ROOT, "skill", "SKILL.md"), "utf8"),
+  );
+  assert.equal(
+    fs.readFileSync(path.join(installedSkillDir, "CLI.md"), "utf8"),
+    fs.readFileSync(path.join(ROOT, "skill", "CLI.md"), "utf8"),
+  );
+  assert.equal(
+    fs.readFileSync(path.join(installedSkillDir, "HYGIENE.md"), "utf8"),
+    fs.readFileSync(path.join(ROOT, "skill", "HYGIENE.md"), "utf8"),
+  );
   const cfgDirStat = fs.statSync(path.join(installHome, ".config", "clanker-drive"));
   assert.equal(cfgDirStat.mode & 0o777, 0o700);
   const cfgStat = fs.statSync(path.join(installHome, ".config", "clanker-drive", "config.json"));
   assert.equal(cfgStat.mode & 0o777, 0o600);
+
+  // Verify /skill, /skill/manifest.json, /skill/:file, and 404 on unknown skill file.
+  const skillLegacyResp = await fetch(`${baseUrl}/skill`, {
+    headers: { Authorization: `Bearer ${RO_TOKEN}` },
+  });
+  assert.equal(skillLegacyResp.status, 200);
+  assert.equal(await skillLegacyResp.text(), fs.readFileSync(path.join(ROOT, "skill", "SKILL.md"), "utf8"));
+
+  const skillManifestResp = await fetch(`${baseUrl}/skill/manifest.json`, {
+    headers: { Authorization: `Bearer ${RO_TOKEN}` },
+  });
+  assert.equal(skillManifestResp.status, 200);
+  const skillManifest = await skillManifestResp.json();
+  assert.ok(
+    Array.isArray(skillManifest.files) &&
+      skillManifest.files.includes("SKILL.md") &&
+      skillManifest.files.includes("CLI.md") &&
+      skillManifest.files.includes("HYGIENE.md"),
+  );
+
+  const skillMissingResp = await fetch(`${baseUrl}/skill/does-not-exist.md`, {
+    headers: { Authorization: `Bearer ${RO_TOKEN}` },
+  });
+  assert.equal(skillMissingResp.status, 404);
+
+  // Verify `clanker-drive upgrade --force` updates all skill files into CLANKER_DRIVE_SKILL_DIR.
+  const upgradeSkillDir = path.join(tmpRoot, "upgrade-skill");
+  const installedBin = path.join(installHome, ".local", "bin", "clanker-drive");
+  const upgradeOut = JSON.parse(
+    execFileSync(installedBin, ["upgrade", "--force", "--json"], {
+      env: {
+        PATH: process.env.PATH,
+        HOME: installHome,
+        CLANKER_DRIVE_URL: baseUrl,
+        CLANKER_DRIVE_TOKEN: RW_TOKEN,
+        CLANKER_DRIVE_SKILL_DIR: upgradeSkillDir,
+      },
+      encoding: "utf8",
+    }),
+  );
+  assert.equal(upgradeOut.upgraded, true);
+  assert.equal(upgradeOut.skill_updated, true);
+  assert.equal(
+    fs.readFileSync(path.join(upgradeSkillDir, "SKILL.md"), "utf8"),
+    fs.readFileSync(path.join(ROOT, "skill", "SKILL.md"), "utf8"),
+  );
+  assert.equal(
+    fs.readFileSync(path.join(upgradeSkillDir, "CLI.md"), "utf8"),
+    fs.readFileSync(path.join(ROOT, "skill", "CLI.md"), "utf8"),
+  );
+  assert.equal(
+    fs.readFileSync(path.join(upgradeSkillDir, "HYGIENE.md"), "utf8"),
+    fs.readFileSync(path.join(ROOT, "skill", "HYGIENE.md"), "utf8"),
+  );
+
+  // Verify self-documenting CLI help works without any auth env vars or config.
+  const noAuthEnv = { PATH: process.env.PATH, HOME: path.join(tmpRoot, "empty-home") };
+  const rootHelp = execFileSync(installedBin, ["--help"], { env: noAuthEnv, encoding: "utf8" });
+  assert.ok(rootHelp.includes("Exit codes") && rootHelp.includes("CLANKER_DRIVE_URL"));
+  const writeHelp = execFileSync(installedBin, ["write", "--help"], { env: noAuthEnv, encoding: "utf8" });
+  assert.ok(writeHelp.includes("Usage: clanker-drive write") && writeHelp.includes("--base-seq"));
+  const mvHelp = execFileSync(installedBin, ["help", "mv"], { env: noAuthEnv, encoding: "utf8" });
+  assert.ok(mvHelp.includes("Usage: clanker-drive mv"));
+  const helpHelp = execFileSync(installedBin, ["help", "--help"], { env: noAuthEnv, encoding: "utf8" });
+  assert.ok(helpHelp.includes("clanker-drive help [command]"));
 
   // -------------------------------------------------------------------------
   // 2. Stateless CLI & Cross-OS DO invariants

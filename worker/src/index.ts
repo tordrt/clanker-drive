@@ -1,7 +1,7 @@
 import type { Env } from "./env.d.ts";
 import { authenticate, parseTokens, type Principal } from "./auth.ts";
 import { ClankerDriveDO, type DoResult, type FileRecord, type UploadSession } from "./drive-do.ts";
-import { BINARY_SHA256, DRIVE_VERSION, SKILL_MD } from "./bundle.ts";
+import { BINARY_SHA256, DRIVE_VERSION, SKILL_FILES, SKILL_MD } from "./bundle.ts";
 import { handleMcpPayload, SUPPORTED_PROTOCOL_VERSIONS, type McpBackend } from "./mcp.ts";
 import {
   DEFAULT_BINARY_CONTENT_TYPE,
@@ -444,6 +444,9 @@ function parseNonNegSafeInt(val: unknown): { ok: true; value?: number } | { ok: 
 }
 
 function installerScript(): string {
+  const skillFileList = Object.keys(SKILL_FILES)
+    .map((f) => `'${f.replace(/'/g, "'\\''")}'`)
+    .join(" ");
   return `#!/bin/sh
 set -eu
 
@@ -500,7 +503,7 @@ chmod 0700 "$CFG_DIR"
 TMP_BIN="$(mktemp "$BIN_DIR/.clanker-drive-install.XXXXXX")"
 TMP_HDR="$(mktemp)"
 TMP_CURL_CFG="$(mktemp)"
-TMP_SKILL="$(mktemp "$SKILL_DIR/.skill-install.XXXXXX")"
+TMP_SKILL=""
 trap 'rm -f "$TMP_BIN" "$TMP_HDR" "$TMP_CURL_CFG" "$TMP_SKILL"' EXIT
 
 chmod 0600 "$TMP_CURL_CFG"
@@ -537,14 +540,20 @@ fi
 chmod 0755 "$TMP_BIN"
 mv "$TMP_BIN" "$BIN_DIR/clanker-drive"
 
-curl -fsS -K "$TMP_CURL_CFG" -o "$TMP_SKILL" -- "$CLANKER_DRIVE_URL/skill"
-chmod 0644 "$TMP_SKILL"
-mv "$TMP_SKILL" "$SKILL_DIR/SKILL.md"
+for SKILL_FILE in ${skillFileList}; do
+  SKILL_DEST="$SKILL_DIR/$SKILL_FILE"
+  mkdir -p "$(dirname "$SKILL_DEST")"
+  TMP_SKILL="$(mktemp "$(dirname "$SKILL_DEST")/.skill-install.XXXXXX")"
+  curl -fsSg -K "$TMP_CURL_CFG" -o "$TMP_SKILL" -- "$CLANKER_DRIVE_URL/skill/$SKILL_FILE"
+  chmod 0644 "$TMP_SKILL"
+  mv "$TMP_SKILL" "$SKILL_DEST"
+  TMP_SKILL=""
+done
 
 CLANKER_DRIVE_URL="$CLANKER_DRIVE_URL" CLANKER_DRIVE_TOKEN="$CLANKER_DRIVE_TOKEN" CLANKER_DRIVE_DIR="$SYNC_DIR" CLANKER_DRIVE_CONFIG="$CFG_DIR/config.json" "$BIN_DIR/clanker-drive" init >/dev/null
 
 echo "Installed clanker-drive ($TARGET) to $BIN_DIR/clanker-drive"
-echo "Installed skill to $SKILL_DIR/SKILL.md"
+echo "Installed skill files to $SKILL_DIR"
 echo "Wrote config to $CFG_DIR/config.json (sync dir: $SYNC_DIR)"
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
@@ -555,6 +564,9 @@ echo "Next: run 'clanker-drive sync' or 'clanker-drive daemon install' to keep $
 }
 
 function windowsInstallerScript(): string {
+  const psSkillFiles = Object.keys(SKILL_FILES)
+    .map((f) => `'${f.replace(/'/g, "''")}'`)
+    .join(", ");
   return `$ErrorActionPreference = 'Stop'
 
 if (-not $env:CLANKER_DRIVE_URL -or -not $env:CLANKER_DRIVE_TOKEN) {
@@ -611,8 +623,14 @@ try {
   Move-Item -Force $tmpBin $dstBin
   Remove-Item -Force -ErrorAction SilentlyContinue "$dstBin.old"
 
-  Invoke-WebRequest -Uri "$driveUrl/skill" -Headers $headers -MaximumRedirection 0 -OutFile $tmpSkill -UseBasicParsing
-  Move-Item -Force $tmpSkill (Join-Path $skillDir "SKILL.md")
+  $skillFiles = @(${psSkillFiles})
+  foreach ($sf in $skillFiles) {
+    $dstSkill = Join-Path $skillDir ($sf -replace '/', '\\')
+    $dstParent = Split-Path -Parent $dstSkill
+    New-Item -ItemType Directory -Force -Path $dstParent | Out-Null
+    Invoke-WebRequest -Uri "$driveUrl/skill/$sf" -Headers $headers -MaximumRedirection 0 -OutFile $tmpSkill -UseBasicParsing
+    Move-Item -Force $tmpSkill $dstSkill
+  }
 
   $cfgObj = [ordered]@{
     url   = $driveUrl
@@ -635,7 +653,7 @@ if (-not ($userPath -split ';' | Where-Object { $_ -eq $binDir })) {
 }
 
 Write-Host "Installed clanker-drive ($target) to $dstBin"
-Write-Host "Installed skill to $(Join-Path $skillDir 'SKILL.md')"
+Write-Host "Installed skill files to $skillDir"
 Write-Host "Wrote config to $(Join-Path $cfgDir 'config.json') (sync dir: $syncDir)"
 Write-Host "Next: run 'clanker-drive sync' or 'clanker-drive daemon install' to keep $syncDir live-synced."
 `;
@@ -888,6 +906,22 @@ export default {
       return new Response(SKILL_MD, {
         status: 200,
         headers: baseHeaders({ "Content-Type": "text/markdown; charset=utf-8" }),
+      });
+    }
+
+    if (method === "GET" && pathname === "/skill/manifest.json") {
+      return jsonResp({ files: Object.keys(SKILL_FILES) });
+    }
+
+    if (method === "GET" && pathname.startsWith("/skill/")) {
+      const rel = pathname.slice("/skill/".length);
+      if (!Object.prototype.hasOwnProperty.call(SKILL_FILES, rel)) {
+        return errResp(404, "skill_file_not_found", `skill file '${rel}' not found`);
+      }
+      const ct = rel.endsWith(".md") ? "text/markdown; charset=utf-8" : "text/plain; charset=utf-8";
+      return new Response(SKILL_FILES[rel], {
+        status: 200,
+        headers: baseHeaders({ "Content-Type": ct }),
       });
     }
 

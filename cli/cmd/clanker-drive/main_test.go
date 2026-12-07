@@ -1,14 +1,17 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 
+	"clanker-drive/internal/client"
 	"clanker-drive/internal/config"
 	kbsync "clanker-drive/internal/sync"
 )
@@ -186,5 +189,140 @@ func TestConflictsHelpers(t *testing.T) {
 	}
 	if !reflect.DeepEqual(flags, []string{"--keep", "conflict", "--remote", "--dry-run"}) {
 		t.Fatalf("unexpected flags: %v", flags)
+	}
+}
+
+func TestCommandHelpAndWantsHelp(t *testing.T) {
+	cmds := []string{
+		"init", "sync", "daemon", "status", "conflicts",
+		"ls", "tree", "read", "cat", "write", "put",
+		"patch", "rm", "delete", "mv", "move",
+		"search", "history", "restore", "upgrade", "version",
+	}
+	for _, cmd := range cmds {
+		text, ok := commandHelp(cmd)
+		if !ok || text == "" {
+			t.Fatalf("expected help text for command %q", cmd)
+		}
+	}
+	if _, ok := commandHelp("nonexistent"); ok {
+		t.Fatal("expected unknown command to return ok=false")
+	}
+
+	if !wantsHelp("write", []string{"--help"}) {
+		t.Fatal("expected wantsHelp=true for write --help")
+	}
+	if !wantsHelp("mv", []string{"-h"}) {
+		t.Fatal("expected wantsHelp=true for mv -h")
+	}
+	if wantsHelp("search", []string{"--", "--help"}) {
+		t.Fatal("expected wantsHelp=false after end-of-flags --")
+	}
+	if wantsHelp("patch", []string{"doc.md", "--old", "--help", "--new", "help"}) {
+		t.Fatal("expected wantsHelp=false when --help is the value of --old")
+	}
+}
+
+func TestSkillPathSafetyAndAtomicWrite(t *testing.T) {
+	for _, good := range []string{"SKILL.md", "CLI.md", "HYGIENE.md", "refs/guide.md"} {
+		if !isSafeSkillRelPath(good) {
+			t.Fatalf("expected safe skill path: %q", good)
+		}
+	}
+	for _, bad := range []string{
+		"", "/SKILL.md", "../escape.md", "a/../b.md", `a\b.md`,
+		"C:evil.md", "SKILL.md:stream", "CON.md", "nul", "notes/LPT1.txt",
+		".hidden", "a/.hidden", "bad?.md", "trail.", "trail ", "a\x00b",
+	} {
+		if isSafeSkillRelPath(bad) {
+			t.Fatalf("expected unsafe skill path rejected: %q", bad)
+		}
+	}
+
+	// Symlink escape inside skillDir must be blocked by os.OpenRoot.
+	if runtime.GOOS != "windows" {
+		skillDir := t.TempDir()
+		outsideDir := t.TempDir()
+		if err := os.Symlink(outsideDir, filepath.Join(skillDir, "sub")); err != nil {
+			t.Fatalf("symlink setup failed: %v", err)
+		}
+		if writeSkillFileAtomic(skillDir, "sub/pwn.md", []byte("nope")) {
+			t.Fatal("expected writeSkillFileAtomic to reject symlink escape")
+		}
+		if _, err := os.Stat(filepath.Join(outsideDir, "pwn.md")); !os.IsNotExist(err) {
+			t.Fatal("file escaped outside skillDir via symlink")
+		}
+	}
+}
+
+func TestUpdateSkillFiles(t *testing.T) {
+	// 1. Multi-file manifest succeeds when all files download cleanly.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/skill/manifest.json":
+			_ = json.NewEncoder(w).Encode(map[string]any{"files": []string{"SKILL.md", "CLI.md"}})
+		case "/skill/SKILL.md":
+			_, _ = w.Write([]byte("# Skill\n"))
+		case "/skill/CLI.md":
+			_, _ = w.Write([]byte("# CLI\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	api := client.New(srv.URL, "tok")
+	if !updateSkillFiles(context.Background(), api, dir) {
+		t.Fatal("expected updateSkillFiles=true")
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "CLI.md")); err != nil || string(b) != "# CLI\n" {
+		t.Fatalf("unexpected CLI.md: %q (%v)", string(b), err)
+	}
+
+	// 2. Partial failure (one file 404s) returns false.
+	partialSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/skill/manifest.json":
+			_ = json.NewEncoder(w).Encode(map[string]any{"files": []string{"SKILL.md", "MISSING.md"}})
+		case "/skill/SKILL.md":
+			_, _ = w.Write([]byte("# Skill\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer partialSrv.Close()
+	if updateSkillFiles(context.Background(), client.New(partialSrv.URL, "tok"), t.TempDir()) {
+		t.Fatal("expected updateSkillFiles=false on partial failure")
+	}
+
+	// 3. Legacy server without /skill/manifest.json falls back to /skill.
+	legacySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/skill" {
+			_, _ = w.Write([]byte("# Legacy Skill\n"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer legacySrv.Close()
+	legacyDir := t.TempDir()
+	if !updateSkillFiles(context.Background(), client.New(legacySrv.URL, "tok"), legacyDir) {
+		t.Fatal("expected legacy fallback updateSkillFiles=true")
+	}
+	if b, err := os.ReadFile(filepath.Join(legacyDir, "SKILL.md")); err != nil || string(b) != "# Legacy Skill\n" {
+		t.Fatalf("unexpected legacy SKILL.md: %q (%v)", string(b), err)
+	}
+
+	// 4. Traversal entry in manifest causes rejection.
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/skill/manifest.json" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"files": []string{"../evil.md"}})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer badSrv.Close()
+	if updateSkillFiles(context.Background(), client.New(badSrv.URL, "tok"), t.TempDir()) {
+		t.Fatal("expected updateSkillFiles=false for traversal entry")
 	}
 }

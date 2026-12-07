@@ -36,34 +36,287 @@ func localVersionInt() int64 {
 	return n
 }
 
-func usage() {
-	fmt.Fprint(os.Stderr, `clanker-drive — live-synced drive for AI agents (text + arbitrary files)
+func writeUsage(w io.Writer) {
+	fmt.Fprint(w, `clanker-drive — live-synced drive for AI agents (text + arbitrary files)
 
 Sync & daemon:
   clanker-drive init [--url URL] [--token TOKEN] [--dir ~/clanker-drive] [--device NAME]
   clanker-drive sync                                 One-shot two-way sync of ~/clanker-drive
-  clanker-drive daemon                               Run foreground live sync daemon
+  clanker-drive daemon [--log-file FILE]             Run foreground live sync daemon
   clanker-drive daemon install|uninstall|status|logs Manage background daemon service
   clanker-drive status                               Daemon state, conflicts, skipped files, server health
   clanker-drive conflicts [ls|diff|resolve]          List, diff, and resolve .conflict-* files
 
 Files (stateless CLI — works without daemon):
-  clanker-drive ls [prefix] [-l|--long]              List live files
-  clanker-drive read <path> [-o|--out F]             Print text or download file
-  clanker-drive write <path> [--file F] [--force]    Write from stdin or local file
-  clanker-drive patch <path> --old A --new B         Targeted string replace (inline text)
-  clanker-drive rm <path> [--force]                  Delete file (recoverable via history)
-  clanker-drive mv <from> <to>                       Rename / move file
+  clanker-drive ls [prefix] [-l|--long]              List live files (alias: tree)
+  clanker-drive read <path> [-o|--out F]             Print text or download file (alias: cat)
+  clanker-drive write <path> [--file F] [--force] [--base-seq N] [--content-type MIME]
+                                                     Write from stdin or local file (alias: put)
+  clanker-drive patch <path> --old A --new B [--base-seq N]
+                                                     Targeted unique string replace (inline text)
+  clanker-drive rm <path> [--force|-f]               Delete file, recoverable via history (alias: delete)
+  clanker-drive mv <from> <to>                       Atomic rename / move (alias: move)
   clanker-drive search <query> [--prefix P] [--limit N]
+                                                     Full-text search (inline) + path search (binaries)
   clanker-drive history <path> [--seq N] [-o|--out F] List versions or read snapshot at seq
   clanker-drive restore <path> --seq N               Restore a historical version (or undelete)
 
 Meta:
-  clanker-drive upgrade [--force]                    Download latest clanker-drive binary + SKILL.md
+  clanker-drive upgrade [--force|-f]                 Download latest clanker-drive binary + skill files
   clanker-drive version                              Show version
+  clanker-drive help [command]                       Show help for a command (or: <command> --help)
 
-Add --json to any command for JSON output.
+Global options & conventions:
+  --json                 Machine-readable JSON output (accepted before or after subcommand)
+  Exit codes             0 ok, 1 error, 2 usage, 3 conflict (409)
+  Env vars               CLANKER_DRIVE_URL, CLANKER_DRIVE_TOKEN, CLANKER_DRIVE_DIR,
+                         CLANKER_DRIVE_DEVICE, CLANKER_DRIVE_CONFIG,
+                         CLANKER_DRIVE_SKILL_DIR, CLANKER_DRIVE_STATE_DIR
 `)
+}
+
+func usage() {
+	writeUsage(os.Stderr)
+}
+
+var commandValueFlags = map[string]map[string]bool{
+	"init":      {"url": true, "token": true, "dir": true, "device": true},
+	"daemon":    {"log-file": true},
+	"conflicts": {"keep": true, "canonical": true},
+	"read":    {"o": true, "out": true},
+	"cat":     {"o": true, "out": true},
+	"write":   {"file": true, "base-seq": true, "content-type": true},
+	"put":     {"file": true, "base-seq": true, "content-type": true},
+	"patch":   {"old": true, "new": true, "base-seq": true},
+	"search":  {"prefix": true, "limit": true},
+	"history": {"seq": true, "o": true, "out": true},
+	"restore": {"seq": true},
+}
+
+func wantsHelp(cmd string, args []string) bool {
+	valFlags := commandValueFlags[cmd]
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return false
+		}
+		if a == "-h" || a == "--help" || a == "-help" {
+			return true
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 && !strings.Contains(a, "=") {
+			name := strings.TrimLeft(a, "-")
+			if valFlags[name] && i+1 < len(args) {
+				i++
+			}
+		}
+	}
+	return false
+}
+
+func commandHelp(cmd string) (string, bool) {
+	switch cmd {
+	case "init":
+		return `Usage: clanker-drive init --url URL --token TOKEN [--dir ~/clanker-drive] [--device NAME] [--json]
+
+Write client configuration to ~/.config/clanker-drive/config.json (mode 0600) and seed
+default .clankerignore on brand-new empty drives.
+
+Flags:
+  --url URL        clanker-drive Worker URL (or CLANKER_DRIVE_URL)
+  --token TOKEN    Bearer token (or CLANKER_DRIVE_TOKEN)
+  --dir PATH       Local sync directory (default: ~/clanker-drive)
+  --device NAME    Device label used in .conflict-* filenames (default: hostname)
+  --json           Output JSON
+`, true
+	case "sync":
+		return `Usage: clanker-drive sync [--json]
+
+Run a one-shot two-way sync between the local sync directory (~/clanker-drive) and the server.
+Conflicts are preserved losslessly as <name>.conflict-<device>-<timestamp>-<hash><ext>.
+
+Flags:
+  --json           Output JSON summary (pulled, pushed, deleted, conflicts, skipped)
+`, true
+	case "daemon":
+		return `Usage:
+  clanker-drive daemon [--log-file FILE]
+  clanker-drive daemon install|uninstall|status|logs [--json]
+
+Run the live-sync daemon in the foreground, or manage the background service
+(launchd on macOS, systemd --user on Linux, Scheduled Task on Windows).
+
+Flags:
+  --log-file FILE  Write daemon logs to FILE (foreground mode)
+  --json           Output JSON (with 'daemon status')
+`, true
+	case "status":
+		return `Usage: clanker-drive status [--json]
+
+Show local sync directory, local seq, tracked file count, daemon status, active
+.conflict-* files, skipped files, and server health/blob capabilities.
+
+Flags:
+  --json           Output JSON
+`, true
+	case "conflicts":
+		return `Usage:
+  clanker-drive conflicts [ls] [--local|--remote|--all] [--json]
+  clanker-drive conflicts diff <path> [--local|--remote] [--json]
+  clanker-drive conflicts resolve <conflict-path> --keep canonical|conflict|delete [--local|--remote] [--dry-run] [--force] [--sync] [--json]
+
+List, inspect/diff, and resolve .conflict-* files created by concurrent edits.
+Auto-detects local ~/clanker-drive when present, or falls back to remote server.
+
+Flags:
+  --local / --remote / --all   Select conflict source
+  --keep MODE                  Resolution mode: canonical, conflict, or delete
+  --dry-run                    Preview resolution without modifying files
+  --force                      Overwrite without extra confirmation/checks
+  --sync                       Trigger sync after local resolution
+  --json                       Output JSON
+`, true
+	case "ls", "tree":
+		return `Usage: clanker-drive ls [prefix] [-l|--long] [--json]
+Aliases: tree
+
+List live files in the drive, optionally filtered by path prefix.
+
+Flags:
+  -l, --long       Include seq, storage (inline/r2), size, content-type, and updated_at
+  --json           Output JSON
+
+Examples:
+  clanker-drive ls
+  clanker-drive ls notes/ -l
+`, true
+	case "read", "cat":
+		return `Usage: clanker-drive read <path> [-o|--out FILE] [--json]
+Aliases: cat
+
+Print a file to stdout or download it atomically to a local file. Refuses to print
+binary files directly to a TTY; pass -o/--out or redirect stdout.
+
+Flags:
+  -o, --out FILE   Write file bytes to FILE instead of stdout
+  --json           Output JSON metadata (and inline content)
+
+Examples:
+  clanker-drive read notes/todo.md
+  clanker-drive read media/diagram.png -o ./diagram.png
+`, true
+	case "write", "put":
+		return `Usage: clanker-drive write <path> [--file FILE] [--force] [--base-seq N] [--content-type MIME] [--json]
+Aliases: put
+
+Create or update a file from stdin or a local file. Automatically streams binary or
+large files to R2 when configured (up to 95 MiB by default).
+
+Flags:
+  --file FILE            Read content from local FILE instead of stdin
+  --base-seq N           Expected current seq for optimistic locking (returns exit code 3 on 409)
+  --force                Overwrite without version check
+  --content-type MIME    Override detected MIME Content-Type
+  --json                 Output JSON
+
+Examples:
+  printf '# Notes\n' | clanker-drive write notes/new.md
+  clanker-drive write assets/report.pdf --file ./report.pdf
+`, true
+	case "patch":
+		return `Usage: clanker-drive patch <path> --old TEXT --new TEXT [--base-seq N] [--json]
+
+Perform a targeted string replacement on an inline text/Markdown file. Fails without
+modifying the file if --old matches zero or multiple times.
+
+Flags:
+  --old TEXT       Exact text to replace (must be unique in the file)
+  --new TEXT       Replacement text
+  --base-seq N     Expected current seq for optimistic locking (returns exit code 3 on 409)
+  --json           Output JSON
+
+Example:
+  clanker-drive patch notes/todo.md --old "- [ ] Ship" --new "- [x] Ship"
+`, true
+	case "rm", "delete":
+		return `Usage: clanker-drive rm <path> [--force|-f] [--json]
+Aliases: delete
+
+Soft-delete a file (writes a tombstone; recoverable via 'history' and 'restore').
+
+Flags:
+  -f, --force      Force delete
+  --json           Output JSON
+`, true
+	case "mv", "move":
+		return `Usage: clanker-drive mv <from> <to> [--json]
+Aliases: move
+
+Atomically rename or move a file (supports case-only renames like Foo.md -> foo.md).
+
+Flags:
+  --json           Output JSON
+`, true
+	case "search":
+		return `Usage: clanker-drive search <query> [--prefix P] [--limit N] [--json]
+
+Search inline text/Markdown notes with full-text search (FTS5 + substring fallback)
+and match binary/R2 files by path. Leading-hyphen queries (e.g. "- [ ]") are supported.
+
+Flags:
+  --prefix P       Restrict results to paths starting with P
+  --limit N        Maximum results (default: 20)
+  --json           Output JSON
+
+Example:
+  clanker-drive search "deployment" --prefix runbooks/
+`, true
+	case "history":
+		return `Usage: clanker-drive history <path> [--seq N] [-o|--out FILE] [--json]
+
+List version history for a path, or read/download a specific historical snapshot.
+
+Flags:
+  --seq N          Read snapshot at sequence number N
+  -o, --out FILE   Save snapshot bytes to FILE (requires --seq)
+  --json           Output JSON
+
+Examples:
+  clanker-drive history notes/todo.md
+  clanker-drive history notes/todo.md --seq 42
+`, true
+	case "restore":
+		return `Usage: clanker-drive restore <path> --seq N [--json]
+
+Restore a file to a previous version (or undelete a deleted file) from version history.
+
+Flags:
+  --seq N          Historical version seq to restore (required)
+  --json           Output JSON
+
+Example:
+  clanker-drive restore notes/todo.md --seq 42
+`, true
+	case "upgrade":
+		return `Usage: clanker-drive upgrade [--force|-f] [--json]
+
+Download the latest clanker-drive binary (verified via SHA-256) and skill files from
+the server, atomically replace the binary, and restart the background daemon if installed.
+
+Flags:
+  -f, --force      Upgrade even if server version is equal to or lower than local version
+  --json           Output JSON
+`, true
+	case "version":
+		return `Usage: clanker-drive version [--json]
+
+Print the local clanker-drive version, OS, and architecture.
+
+Flags:
+  --json           Output JSON
+`, true
+	default:
+		return "", false
+	}
 }
 
 func humanBytes(n int64) string {
@@ -262,16 +515,40 @@ func main() {
 		globalJSON = true
 		rawArgs = rawArgs[1:]
 	}
-	if len(rawArgs) == 0 || rawArgs[0] == "-h" || rawArgs[0] == "--help" || rawArgs[0] == "help" {
+	if len(rawArgs) == 0 {
 		usage()
-		if len(rawArgs) == 0 {
-			os.Exit(2)
-		}
+		os.Exit(2)
+	}
+	if rawArgs[0] == "-h" || rawArgs[0] == "--help" || rawArgs[0] == "-help" {
+		writeUsage(os.Stdout)
 		return
+	}
+	if rawArgs[0] == "help" {
+		if len(rawArgs) == 1 || rawArgs[1] == "-h" || rawArgs[1] == "--help" || rawArgs[1] == "-help" || rawArgs[1] == "help" {
+			writeUsage(os.Stdout)
+			return
+		}
+		if text, ok := commandHelp(rawArgs[1]); ok {
+			fmt.Print(text)
+			return
+		}
+		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", rawArgs[1])
+		usage()
+		os.Exit(2)
 	}
 
 	cmd := rawArgs[0]
 	rest := rawArgs[1:]
+
+	if wantsHelp(cmd, rest) {
+		if text, ok := commandHelp(cmd); ok {
+			fmt.Print(text)
+			return
+		}
+		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", cmd)
+		usage()
+		os.Exit(2)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -1459,23 +1736,8 @@ func cmdUpgrade(ctx context.Context, cfg config.Config, api *client.Client, args
 		}
 	}
 
-	// Update SKILL.md alongside binary upgrade.
-	skillUpdated := false
-	if skillBytes, err := api.DownloadSkill(ctx); err == nil {
-		skillPath := config.SkillPath()
-		if err := os.MkdirAll(filepath.Dir(skillPath), 0o755); err == nil {
-			if stmp, err := os.CreateTemp(filepath.Dir(skillPath), ".skill-tmp-*"); err == nil {
-				_, wErr := stmp.Write(skillBytes)
-				_ = stmp.Chmod(0o644)
-				_ = stmp.Close()
-				if wErr == nil && os.Rename(stmp.Name(), skillPath) == nil {
-					skillUpdated = true
-				} else {
-					_ = os.Remove(stmp.Name())
-				}
-			}
-		}
-	}
+	// Update skill files alongside binary upgrade.
+	skillUpdated := updateSkillFiles(ctx, api, config.SkillDir())
 
 	restarted := false
 	if daemon.ServiceInstalled() {
@@ -1500,4 +1762,120 @@ func cmdUpgrade(ctx context.Context, cfg config.Config, api *client.Client, args
 	if restarted {
 		fmt.Println("Restarted background clanker-drive daemon service.")
 	}
+}
+
+const (
+	maxSkillFiles      = 64
+	maxTotalSkillBytes = 4 * 1024 * 1024
+)
+
+func isSafeSkillRelPath(rel string) bool {
+	if rel == "" || len(rel) > kbsync.MaxPathBytes || strings.HasPrefix(rel, "/") || strings.Contains(rel, `\`) || hasControlChars(rel) {
+		return false
+	}
+	if !filepath.IsLocal(filepath.FromSlash(rel)) {
+		return false
+	}
+	for _, part := range strings.Split(rel, "/") {
+		if part == "" || part == "." || part == ".." || strings.HasPrefix(part, ".") || len(part) > kbsync.MaxBasenameBytes {
+			return false
+		}
+		if kbsync.IsInvalidCrossOSSegment(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func writeSkillFileAtomic(skillDir, rel string, data []byte) bool {
+	if !isSafeSkillRelPath(rel) {
+		return false
+	}
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		return false
+	}
+	root, err := os.OpenRoot(skillDir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+
+	osRel := filepath.FromSlash(rel)
+	parent := filepath.Dir(osRel)
+	if parent != "." {
+		if err := root.MkdirAll(parent, 0o755); err != nil {
+			return false
+		}
+	}
+
+	tmpName := fmt.Sprintf(".skill-tmp-%d-%d", os.Getpid(), time.Now().UnixNano())
+	tmpRel := tmpName
+	if parent != "." {
+		tmpRel = filepath.Join(parent, tmpName)
+	}
+	stmp, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return false
+	}
+	_, wErr := stmp.Write(data)
+	sErr := stmp.Sync()
+	_ = stmp.Chmod(0o644)
+	cErr := stmp.Close()
+	if wErr == nil && sErr == nil && cErr == nil && root.Rename(tmpRel, osRel) == nil {
+		return true
+	}
+	_ = root.Remove(tmpRel)
+	return false
+}
+
+func updateSkillFiles(ctx context.Context, api *client.Client, skillDir string) bool {
+	sCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	files, err := api.ListSkillFiles(sCtx)
+	if err != nil || len(files) == 0 {
+		// Fall back to legacy single-file /skill endpoint for older servers.
+		skillBytes, dlErr := api.DownloadSkill(sCtx)
+		if dlErr != nil {
+			return false
+		}
+		return writeSkillFileAtomic(skillDir, "SKILL.md", skillBytes)
+	}
+
+	seen := make(map[string]bool, len(files))
+	unique := make([]string, 0, len(files))
+	for _, rel := range files {
+		if !isSafeSkillRelPath(rel) {
+			return false
+		}
+		if seen[rel] {
+			continue
+		}
+		seen[rel] = true
+		unique = append(unique, rel)
+		if len(unique) > maxSkillFiles {
+			return false
+		}
+	}
+	if len(unique) == 0 {
+		return false
+	}
+
+	var totalBytes int64
+	updated := 0
+	for _, rel := range unique {
+		data, dlErr := api.DownloadSkillFile(sCtx, rel)
+		if dlErr != nil {
+			return false
+		}
+		totalBytes += int64(len(data))
+		if totalBytes > maxTotalSkillBytes {
+			return false
+		}
+		if !writeSkillFileAtomic(skillDir, rel, data) {
+			return false
+		}
+		updated++
+	}
+	return updated == len(unique)
 }

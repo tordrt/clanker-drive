@@ -777,10 +777,60 @@ func (c *Client) DownloadBinary(ctx context.Context, target string) (data []byte
 }
 
 func (c *Client) DownloadSkill(ctx context.Context) ([]byte, error) {
+	return c.downloadSkillURL(ctx, c.BaseURL+"/skill")
+}
+
+func (c *Client) ListSkillFiles(ctx context.Context) ([]string, error) {
 	if err := ValidateBaseURL(c.BaseURL); err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/skill", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/skill/manifest.json", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	c.recordVersion(resp.Header)
+	raw, err := readBodyLimited(resp.Body, maxSkillResponseBytes)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, fmt.Errorf("list skill files: unexpected HTTP redirect (%d)", resp.StatusCode)
+	}
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("list skill files (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var out struct {
+		Files []string `json:"files"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("decode skill manifest: %w", err)
+	}
+	return out.Files, nil
+}
+
+func (c *Client) DownloadSkillFile(ctx context.Context, relPath string) ([]byte, error) {
+	parts := strings.Split(relPath, "/")
+	escaped := make([]string, len(parts))
+	for i, p := range parts {
+		if p == "" || p == "." || p == ".." || strings.ContainsAny(p, `\:`) {
+			return nil, fmt.Errorf("invalid skill file path: %q", relPath)
+		}
+		escaped[i] = url.PathEscape(p)
+	}
+	return c.downloadSkillURL(ctx, c.BaseURL+"/skill/"+strings.Join(escaped, "/"))
+}
+
+func (c *Client) downloadSkillURL(ctx context.Context, endpoint string) ([]byte, error) {
+	if err := ValidateBaseURL(c.BaseURL); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}

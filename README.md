@@ -40,7 +40,7 @@ Ephemeral / CLI boxes:                Cloudflare Worker
 ├── cli/                         # Static Go binary (CGO_ENABLED=0): coder/websocket + fsnotify + x/text + x/sys
 │   ├── cmd/clanker-drive/
 │   └── internal/{client,config,daemon,sync,watch}/
-├── skill/SKILL.md               # Concise agent skill, served at /skill and installed automatically
+├── skill/                       # Agent skill (SKILL.md, CLI.md, HYGIENE.md), served at /skill* and installed automatically
 └── tests/                       # Worker unit tests + real wrangler dev 2-daemon live sync E2E tests
 ```
 
@@ -119,9 +119,9 @@ clanker-drive daemon install             # sets up per-user Scheduled Task (ONLO
 clanker-drive status
 ```
 
-The installer detects your OS/arch, downloads `/bin/<os>-<arch>` (verified via `X-Clanker-Drive-SHA256`), and installs `clanker-drive` (`~/.local/bin/clanker-drive` or `%LOCALAPPDATA%\clanker-drive\bin\clanker-drive.exe`), `SKILL.md` (`~/.agents/skills/clanker-drive/SKILL.md`), and `config.json` (`~/.config/clanker-drive/config.json` mode `0600` or `%APPDATA%\clanker-drive\config.json`). Overrides: `CLANKER_DRIVE_BIN_DIR`, `CLANKER_DRIVE_SKILL_DIR`, `CLANKER_DRIVE_DIR`, `XDG_CONFIG_HOME`.
+The installer detects your OS/arch, downloads `/bin/<os>-<arch>` (verified via `X-Clanker-Drive-SHA256`), and installs `clanker-drive` (`~/.local/bin/clanker-drive` or `%LOCALAPPDATA%\clanker-drive\bin\clanker-drive.exe`), skill files (`~/.agents/skills/clanker-drive/{SKILL.md,CLI.md,HYGIENE.md}`), and `config.json` (`~/.config/clanker-drive/config.json` mode `0600` or `%APPDATA%\clanker-drive\config.json`). Overrides: `CLANKER_DRIVE_BIN_DIR`, `CLANKER_DRIVE_SKILL_DIR`, `CLANKER_DRIVE_DIR`, `XDG_CONFIG_HOME`.
 
-**Rolling out updates:** edit Go code or `skill/SKILL.md`, run `npm run deploy`, commit `version.json`. Existing clients see the higher `X-Clanker-Drive-Version` and print an upgrade hint; run `clanker-drive upgrade` to atomically swap the binary, update `SKILL.md`, and restart the background daemon.
+**Rolling out updates:** edit Go code or files in `skill/`, run `npm run deploy`, commit `version.json`. Existing clients see the higher `X-Clanker-Drive-Version` and print an upgrade hint; run `clanker-drive upgrade` to atomically swap the binary, update the skill files, and restart the background daemon.
 
 **Rotating tokens:** `wrangler secret put CLANKER_DRIVE_TOKENS` takes effect immediately—including closing any hibernated WebSockets authenticated with a revoked token.
 
@@ -158,7 +158,7 @@ Files (stateless — works without daemon):
   clanker-drive restore <path> --seq N               Restore a previous version (or undelete)
 
 Meta:
-  clanker-drive upgrade [--force]                    Download latest binary + SKILL.md (restarts daemon)
+  clanker-drive upgrade [--force]                    Download latest binary + skill files (restarts daemon)
   clanker-drive version
 ```
 
@@ -190,7 +190,7 @@ All routes require `Authorization: Bearer <token>`; authenticated responses carr
 | Route | Scope | Notes |
 |---|---|---|
 | `POST /mcp` | ro/rw | Stateless Streamable HTTP MCP (JSON-RPC 2.0) endpoint (`ro` exposes read tools only) |
-| `GET /install`, `/install.ps1`, `/skill`, `/bin/:target` | ro | Unix/Windows installers, `SKILL.md`, static Go binaries (`X-Clanker-Drive-SHA256`) |
+| `GET /install`, `/install.ps1`, `/skill`, `/skill/manifest.json`, `/skill/:file`, `/bin/:target` | ro | Unix/Windows installers, skill files (`SKILL.md`, `CLI.md`, `HYGIENE.md`), static Go binaries (`X-Clanker-Drive-SHA256`) |
 | `GET /v1/ws` | ro/rw | Notify-only WebSocket Hibernation channel |
 | `GET /v1/changes?since=&limit=&max_bytes=` | ro | Byte-paginated incremental change feed (includes tombstones) |
 | `GET /v1/files?prefix=` | ro | List live files |
