@@ -45,6 +45,7 @@ Sync & daemon:
   clanker-drive daemon                               Run foreground live sync daemon
   clanker-drive daemon install|uninstall|status|logs Manage background daemon service
   clanker-drive status                               Daemon state, conflicts, skipped files, server health
+  clanker-drive conflicts [ls|diff|resolve]          List, diff, and resolve .conflict-* files
 
 Files (stateless CLI — works without daemon):
   clanker-drive ls [prefix] [-l|--long]              List live files
@@ -308,6 +309,8 @@ func main() {
 	case "status":
 		_, _, subJSON := splitArgs(rest, nil, nil, false)
 		cmdStatus(ctx, cfg, globalJSON || subJSON)
+	case "conflicts":
+		cmdConflicts(ctx, cfg, rest, globalJSON)
 	case "ls", "tree":
 		api := requireAuth(cfg)
 		cmdLS(ctx, api, rest, globalJSON)
@@ -625,6 +628,7 @@ func cmdStatus(ctx context.Context, cfg config.Config, jsonOut bool) {
 		for _, c := range conflicts {
 			fmt.Printf("  %s\n", c)
 		}
+		fmt.Println("  (run 'clanker-drive conflicts' to inspect or resolve)")
 	}
 	if hasStatus && len(st.SkippedFiles) > 0 {
 		fmt.Printf("skipped (%d):\n", len(st.SkippedFiles))

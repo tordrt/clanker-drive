@@ -48,6 +48,34 @@ func newMockServerOpts(enableR2 bool) (*mockServer, *httptest.Server) {
 		w.Header().Set("Content-Type", "application/json")
 
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/files":
+			prefix := r.URL.Query().Get("prefix")
+			var metas []client.FileMeta
+			for _, rec := range ms.files {
+				if rec.Deleted {
+					continue
+				}
+				if prefix != "" && !strings.HasPrefix(rec.Path, prefix) {
+					continue
+				}
+				metas = append(metas, rec.FileMeta)
+			}
+			_ = json.NewEncoder(w).Encode(client.ListFilesResponse{
+				Count:     len(metas),
+				LatestSeq: ms.seq,
+				Files:     metas,
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/file":
+			p := r.URL.Query().Get("path")
+			rec, ok := ms.files[p]
+			if !ok || rec.Deleted {
+				w.WriteHeader(404)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "not_found", "message": "not found"}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(rec)
+
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/changes":
 			var since int64
 			if v := r.URL.Query().Get("since"); v != "" {

@@ -591,6 +591,82 @@ test("full Worker + SQLite DO + Go CLI + 2-daemon live sync E2E", async (t) => {
     "binary conflict file synced to Device A",
   );
 
+  // 5d-bis. `clanker-drive conflicts` list, diff, and resolve (local + remote, text + binary).
+  const textConflictRel = `tasks/${conflictName}`;
+  const binConflictRel = `media/${binConflictName}`;
+
+  const localConflicts = JSON.parse(runDrive(["conflicts", "--json"], envB));
+  assert.equal(localConflicts.source, "local");
+  assert.equal(localConflicts.count, 2);
+  const localTextEntry = localConflicts.conflicts.find((c) => c.conflict_path === textConflictRel);
+  const localBinEntry = localConflicts.conflicts.find((c) => c.conflict_path === binConflictRel);
+  assert.ok(localTextEntry, "expected text conflict in local conflicts list");
+  assert.equal(localTextEntry.canonical_path, "tasks/active.md");
+  assert.equal(localTextEntry.canonical_confidence, "exact");
+  assert.equal(localTextEntry.device, "desktop");
+  assert.equal(localTextEntry.is_binary, false);
+  assert.ok(localBinEntry, "expected binary conflict in local conflicts list");
+  assert.equal(localBinEntry.canonical_path, "media/screenshot.png");
+  assert.equal(localBinEntry.is_binary, true);
+
+  // Stateless remote listing (no local sync dir configured).
+  const statelessEnv = { ...cliEnv, CLANKER_DRIVE_DIR: path.join(tmpRoot, "no-such-dir") };
+  const remoteConflicts = JSON.parse(runDrive(["conflicts", "--json"], statelessEnv));
+  assert.equal(remoteConflicts.source, "remote");
+  assert.equal(remoteConflicts.count, 2);
+
+  // Diff text conflict by canonical path on Device B.
+  const textDiff = JSON.parse(runDrive(["conflicts", "diff", "tasks/active.md", "--json"], envB));
+  assert.equal(textDiff.is_binary, false);
+  assert.equal(textDiff.identical, false);
+  assert.ok(textDiff.diff.includes("-- [x] Ship kb v2 (from laptop)"), `unexpected diff:\n${textDiff.diff}`);
+  assert.ok(textDiff.diff.includes("+- [ ] Ship kb v2 (offline desktop edit)"), `unexpected diff:\n${textDiff.diff}`);
+
+  // Diff binary conflict returns metadata only (no binary bytes in diff).
+  const binDiff = JSON.parse(runDrive(["conflicts", "diff", binConflictRel, "--json"], envB));
+  assert.equal(binDiff.is_binary, true);
+  assert.equal(binDiff.diff || "", "");
+
+  // Resolve text conflict locally (--keep canonical) -> converges across both daemons.
+  const textResolve = JSON.parse(
+    runDrive(["conflicts", "resolve", textConflictRel, "--keep", "canonical", "--json"], envB),
+  );
+  assert.equal(textResolve.mode, "local");
+  assert.equal(textResolve.strategy, "canonical");
+  await waitUntil(
+    () =>
+      !fs.existsSync(path.join(dirA, "tasks", conflictName)) &&
+      !fs.existsSync(path.join(dirB, "tasks", conflictName)),
+    8_000,
+    "resolved text conflict deleted on both A and B",
+  );
+  assert.equal(
+    fs.readFileSync(path.join(dirA, "tasks", "active.md"), "utf8"),
+    "- [x] Ship kb v2 (from laptop)\n",
+  );
+
+  // Resolve binary R2 conflict remotely (--keep conflict) -> 0-byte CommitBlob converges losslessly on both daemons.
+  const binResolve = JSON.parse(
+    runDrive(["conflicts", "resolve", binConflictRel, "--keep", "conflict", "--remote", "--json"], statelessEnv),
+  );
+  assert.equal(binResolve.mode, "remote");
+  assert.equal(binResolve.strategy, "conflict");
+  assert.ok(binResolve.canonical_seq > 0);
+  assert.ok(binResolve.deleted_seq > 0);
+  await waitUntil(
+    () =>
+      !fs.existsSync(path.join(dirA, "media", binConflictName)) &&
+      !fs.existsSync(path.join(dirB, "media", binConflictName)) &&
+      fs.readFileSync(path.join(dirA, "media", "screenshot.png")).equals(pngBEdit) &&
+      fs.readFileSync(path.join(dirB, "media", "screenshot.png")).equals(pngBEdit),
+    8_000,
+    "resolved binary R2 conflict converged on both A and B",
+  );
+
+  // Verify no active conflicts remain anywhere.
+  const remaining = JSON.parse(runDrive(["conflicts", "--all", "--json"], envB));
+  assert.equal(remaining.count, 0);
+
   // 5e. Nightly maintenance & safe R2 GC endpoint.
   const backupResp = await (
     await fetch(`${baseUrl}/v1/backup?gc_grace_ms=0`, {

@@ -292,6 +292,13 @@ func (e *Engine) recordManifestEntry(root *os.Root, normRel string, seq int64, h
 	e.Manifest.Files[normRel] = entry
 }
 
+func (e *Engine) recordConflictMeta(conflictPath string, meta ConflictMeta) {
+	if e.Manifest.Conflicts == nil {
+		e.Manifest.Conflicts = make(map[string]ConflictMeta)
+	}
+	e.Manifest.Conflicts[conflictPath] = meta
+}
+
 func pruneEmptyParentsRoot(root *os.Root, normRel string) {
 	dir := path.Dir(normRel)
 	for dir != "." && dir != "" && dir != "/" {
@@ -691,10 +698,12 @@ func (e *Engine) applyRemoteChange(ctx context.Context, root *os.Root, ch client
 		if !local.exists || !local.exactCase {
 			// Either already absent or disk has a differently-cased file — never delete it.
 			delete(e.Manifest.Files, normPath)
+			delete(e.Manifest.Conflicts, normPath)
 			return "", false, false, nil
 		}
 		if local.isSymlink || !local.isRegular || local.tooLarge {
 			delete(e.Manifest.Files, normPath)
+			delete(e.Manifest.Conflicts, normPath)
 			e.Skipped[normPath] = "non-regular-or-symlink"
 			return "", false, false, nil
 		}
@@ -705,6 +714,7 @@ func (e *Engine) applyRemoteChange(ctx context.Context, root *os.Root, ch client
 			}
 			pruneEmptyParentsRoot(root, local.actualRel)
 			delete(e.Manifest.Files, normPath)
+			delete(e.Manifest.Conflicts, normPath)
 			return "", false, true, nil
 		}
 		// Local file is dirty or untracked (local edit vs remote delete):
@@ -772,7 +782,8 @@ func (e *Engine) applyRemoteChange(ctx context.Context, root *os.Root, ch client
 	}
 
 	// Local is dirty, untracked, or case-colliding AND differs from remote -> Conflict!
-	cPath := ConflictPath(normPath, e.Device, e.now(), local.hash)
+	now := e.now()
+	cPath := ConflictPath(normPath, e.Device, now, local.hash)
 	if _, statErr := root.Lstat(cPath); statErr != nil {
 		if !errors.Is(statErr, os.ErrNotExist) {
 			return "", false, false, statErr
@@ -793,6 +804,24 @@ func (e *Engine) applyRemoteChange(ctx context.Context, root *os.Root, ch client
 		return "", false, false, err
 	}
 	e.recordManifestEntry(root, normPath, ch.Seq, ch.Hash)
+	reason := "pull-dirty"
+	if local.exists && !local.exactCase {
+		reason = "case-collision"
+	}
+	baseSeq := int64(0)
+	if tracked {
+		baseSeq = entry.Seq
+	}
+	e.recordConflictMeta(cPath, ConflictMeta{
+		CanonicalPath: normPath,
+		Device:        e.Device,
+		CreatedAt:     now.UTC().Format(time.RFC3339),
+		LocalHash:     local.hash,
+		RemoteHash:    ch.Hash,
+		RemoteSeq:     ch.Seq,
+		BaseSeq:       baseSeq,
+		Reason:        reason,
+	})
 	return cPath, true, false, nil
 }
 
@@ -1435,6 +1464,18 @@ func (e *Engine) PushAll(ctx context.Context) (Summary, error) {
 		}
 	}
 
+	// Prune stale conflict metadata for conflict files no longer present on disk or in manifest.
+	for cp := range e.Manifest.Conflicts {
+		if _, onDisk := seen[cp]; !onDisk {
+			if _, inManifest := e.Manifest.Files[cp]; !inManifest {
+				delete(e.Manifest.Conflicts, cp)
+			}
+		}
+	}
+	if len(e.Manifest.Conflicts) == 0 {
+		e.Manifest.Conflicts = nil
+	}
+
 	if err := e.saveManifest(); err != nil {
 		return sum, err
 	}
@@ -1607,6 +1648,10 @@ func (e *Engine) deleteOne(ctx context.Context, normPath string, sum *Summary) e
 		return err
 	}
 	delete(e.Manifest.Files, normPath)
+	delete(e.Manifest.Conflicts, normPath)
+	if len(e.Manifest.Conflicts) == 0 {
+		e.Manifest.Conflicts = nil
+	}
 	if resp.Seq == e.Manifest.LastSeq+1 {
 		e.Manifest.LastSeq = resp.Seq
 	}
@@ -1774,7 +1819,8 @@ func (e *Engine) pushOneAttempt(ctx context.Context, root *os.Root, normPath, kn
 					return nil
 				}
 				// True edit-vs-edit conflict: save local copy to .conflict file via streaming copy, apply remote.
-				cPath := ConflictPath(normPath, e.Device, e.now(), local.hash)
+				now := e.now()
+				cPath := ConflictPath(normPath, e.Device, now, local.hash)
 				if _, statErr := root.Lstat(cPath); statErr != nil {
 					if !errors.Is(statErr, os.ErrNotExist) {
 						return statErr
@@ -1788,6 +1834,16 @@ func (e *Engine) pushOneAttempt(ctx context.Context, root *os.Root, normPath, kn
 					return err
 				}
 				e.recordManifestEntry(root, normPath, apiErr.Current.Seq, remoteHash)
+				e.recordConflictMeta(cPath, ConflictMeta{
+					CanonicalPath: normPath,
+					Device:        e.Device,
+					CreatedAt:     now.UTC().Format(time.RFC3339),
+					LocalHash:     local.hash,
+					RemoteHash:    remoteHash,
+					RemoteSeq:     apiErr.Current.Seq,
+					BaseSeq:       baseSeq,
+					Reason:        "push-409",
+				})
 				sum.Conflicts = append(sum.Conflicts, cPath)
 				sum.Pulled++
 				// Push conflict file so all devices see it.

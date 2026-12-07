@@ -26,7 +26,7 @@ const (
 )
 
 var (
-	conflictSuffixRe  = regexp.MustCompile(`\.conflict-[a-zA-Z0-9-]+-\d{8}-\d{6}(?:-[0-9a-f]{6})?$`)
+	conflictSuffixRe  = regexp.MustCompile(`\.conflict-([a-zA-Z0-9-]+)-(\d{8}-\d{6})(?:-([0-9a-f]{6}))?$`)
 	windowsReservedRe = regexp.MustCompile(`(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)`)
 )
 
@@ -151,12 +151,100 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 	return s[:i]
 }
 
+// ParsedConflict holds structured metadata extracted from a generated conflict filename.
+type ParsedConflict struct {
+	ConflictPath     string    `json:"conflict_path"`
+	CanonicalPath    string    `json:"canonical_path"`
+	Device           string    `json:"device"`
+	Timestamp        time.Time `json:"timestamp"`
+	HashPrefix       string    `json:"hash_prefix,omitempty"`
+	TruncatedSuspect bool      `json:"truncated_suspect,omitempty"`
+	DotfileSuspect   bool      `json:"dotfile_suspect,omitempty"`
+	DotfileCandidate string    `json:"dotfile_candidate,omitempty"`
+}
+
+// ParseConflictPath extracts conflict metadata from a relative conflict path by anchoring
+// on the rightmost `.conflict-<device>-<YYYYMMDD-HHMMSS>[-<hash6>]` suffix before ext.
+func ParseConflictPath(rel string) (ParsedConflict, bool) {
+	normPath := norm.NFC.String(strings.ReplaceAll(filepath.ToSlash(rel), "\\", "/"))
+	normPath = strings.TrimPrefix(normPath, "./")
+	if normPath == "" || strings.HasPrefix(normPath, "/") || strings.HasSuffix(normPath, "/") {
+		return ParsedConflict{}, false
+	}
+	dir := path.Dir(normPath)
+	base := path.Base(normPath)
+
+	// Check base directly first so extensionless conflict files (e.g.
+	// "Makefile.conflict-linux-20261206-173005-112233", where path.Ext would treat
+	// ".conflict-..." as the extension) are matched accurately.
+	var stem, ext string
+	var idx []int
+	if m := conflictSuffixRe.FindStringSubmatchIndex(base); m != nil {
+		stem = base
+		ext = ""
+		idx = m
+	} else {
+		ext = path.Ext(base)
+		stem = strings.TrimSuffix(base, ext)
+		if stem == "" {
+			return ParsedConflict{}, false
+		}
+		idx = conflictSuffixRe.FindStringSubmatchIndex(stem)
+	}
+	if idx == nil {
+		return ParsedConflict{}, false
+	}
+	prefix := stem[:idx[0]]
+	if prefix == "" {
+		return ParsedConflict{}, false
+	}
+	device := stem[idx[2]:idx[3]]
+	tsStr := stem[idx[4]:idx[5]]
+	ts, err := time.Parse("20060102-150405", tsStr)
+	if err != nil {
+		return ParsedConflict{}, false
+	}
+	ts = ts.UTC()
+
+	hashPrefix := ""
+	if idx[6] >= 0 && idx[7] >= 0 {
+		hashPrefix = stem[idx[6]:idx[7]]
+	}
+
+	canonicalBase := prefix + ext
+	canonicalPath := canonicalBase
+	if dir != "." && dir != "" {
+		canonicalPath = dir + "/" + canonicalBase
+	}
+
+	dotfileSuspect := prefix == "file" && ext != ""
+	dotfileCandidate := ""
+	if dotfileSuspect {
+		if dir != "." && dir != "" {
+			dotfileCandidate = dir + "/" + ext
+		} else {
+			dotfileCandidate = ext
+		}
+	}
+
+	truncatedSuspect := len(base) >= MaxBasenameBytes-4 || len(normPath) >= MaxPathBytes-4 || (prefix == "file" && ext == "")
+
+	return ParsedConflict{
+		ConflictPath:     normPath,
+		CanonicalPath:    canonicalPath,
+		Device:           device,
+		Timestamp:        ts,
+		HashPrefix:       hashPrefix,
+		TruncatedSuspect: truncatedSuspect,
+		DotfileSuspect:   dotfileSuspect,
+		DotfileCandidate: dotfileCandidate,
+	}, true
+}
+
 // IsConflictPath reports whether a relative path looks like a generated conflict file.
 func IsConflictPath(rel string) bool {
-	base := path.Base(rel)
-	ext := path.Ext(base)
-	stem := strings.TrimSuffix(base, ext)
-	return conflictSuffixRe.MatchString(stem)
+	_, ok := ParseConflictPath(rel)
+	return ok
 }
 
 // ConflictPath builds a deterministic, non-cascading conflict filename:
@@ -165,10 +253,17 @@ func ConflictPath(relPath, device string, now time.Time, contentHash string) str
 	normPath := norm.NFC.String(filepath.ToSlash(relPath))
 	dir := path.Dir(normPath)
 	base := path.Base(normPath)
-	ext := path.Ext(base)
-	stem := strings.TrimSuffix(base, ext)
-	// Strip any prior .conflict-* suffix so conflicts never nest recursively.
-	stem = conflictSuffixRe.ReplaceAllString(stem, "")
+	var stem, ext string
+	if conflictSuffixRe.MatchString(base) {
+		// Extensionless prior conflict file: strip suffix directly from base.
+		stem = conflictSuffixRe.ReplaceAllString(base, "")
+		ext = ""
+	} else {
+		ext = path.Ext(base)
+		stem = strings.TrimSuffix(base, ext)
+		// Strip any prior .conflict-* suffix so conflicts never nest recursively.
+		stem = conflictSuffixRe.ReplaceAllString(stem, "")
+	}
 	if stem == "" {
 		stem = "file"
 	}

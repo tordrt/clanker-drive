@@ -15,10 +15,24 @@ type ManifestEntry struct {
 	ModTime int64  `json:"mtime,omitempty"`
 }
 
+// ConflictMeta stores exact provenance for a conflict file created by this device,
+// preserving the true canonical path even for dotfiles or length-truncated names.
+type ConflictMeta struct {
+	CanonicalPath string `json:"canonical_path"`
+	Device        string `json:"device"`
+	CreatedAt     string `json:"created_at"`
+	LocalHash     string `json:"local_hash"`
+	RemoteHash    string `json:"remote_hash,omitempty"`
+	RemoteSeq     int64  `json:"remote_seq,omitempty"`
+	BaseSeq       int64  `json:"base_seq,omitempty"`
+	Reason        string `json:"reason,omitempty"` // "pull-dirty" | "push-409" | "case-collision"
+}
+
 type Manifest struct {
-	LastSeq int64                    `json:"last_seq"`
-	SavedAt int64                    `json:"saved_at,omitempty"`
-	Files   map[string]ManifestEntry `json:"files"`
+	LastSeq   int64                    `json:"last_seq"`
+	SavedAt   int64                    `json:"saved_at,omitempty"`
+	Files     map[string]ManifestEntry `json:"files"`
+	Conflicts map[string]ConflictMeta  `json:"conflicts,omitempty"`
 }
 
 func NewManifest() Manifest {

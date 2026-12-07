@@ -132,3 +132,59 @@ func TestSeedDefaultIgnoreIfFresh(t *testing.T) {
 		t.Fatal("expected .clankerignore not created on existing drive")
 	}
 }
+
+func TestConflictsHelpers(t *testing.T) {
+	existingDir := t.TempDir()
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+
+	// Auto-detect picks local when dir exists, remote when stateless.
+	if src, err := resolveConflictSource(config.Config{Dir: existingDir}, false, false, false); err != nil || src != "local" {
+		t.Fatalf("expected local, got %q err=%v", src, err)
+	}
+	if src, err := resolveConflictSource(config.Config{Dir: missingDir}, false, false, false); err != nil || src != "remote" {
+		t.Fatalf("expected remote, got %q err=%v", src, err)
+	}
+	if _, err := resolveConflictSource(config.Config{Dir: existingDir}, true, true, false); err == nil {
+		t.Fatal("expected error for mutually exclusive --local and --remote")
+	}
+
+	// resolveDiffTarget resolves canonical -> single conflict, handles NFD/NFC, errors on missing or ambiguous.
+	entries := []kbsync.ConflictEntry{
+		{ConflictPath: "a.conflict-dev1-20261207-100000-111111.md", CanonicalPath: "a.md"},
+		{ConflictPath: "caf\u00e9.conflict-dev1-20261207-100000-111111.md", CanonicalPath: "caf\u00e9.md"},
+		{ConflictPath: "b.conflict-dev1-20261207-100000-222222.md", CanonicalPath: "b.md"},
+		{ConflictPath: "b.conflict-dev2-20261207-100100-333333.md", CanonicalPath: "b.md"},
+	}
+	got, err := resolveDiffTarget(entries, "a.md", false)
+	if err != nil || got != "a.conflict-dev1-20261207-100000-111111.md" {
+		t.Fatalf("expected single match for a.md, got %q err=%v", got, err)
+	}
+	// NFD input from macOS should match NFC canonical path.
+	gotNFC, err := resolveDiffTarget(entries, "cafe\u0301.md", false)
+	if err != nil || gotNFC != "caf\u00e9.conflict-dev1-20261207-100000-111111.md" {
+		t.Fatalf("expected NFD->NFC match, got %q err=%v", gotNFC, err)
+	}
+	if _, err := resolveDiffTarget(entries, "b.md", false); err == nil {
+		t.Fatal("expected ambiguity error for b.md with 2 conflicts")
+	}
+	if _, err := resolveDiffTarget(entries, "no-conflict.md", false); err == nil {
+		t.Fatal("expected error when non-conflict target has 0 active conflicts")
+	}
+
+	// splitArgs handles conflicts resolve flags cleanly.
+	flags, pos, jsonOut := splitArgs(
+		[]string{"notes.conflict-mac-20261207-100000-abcdef.md", "--keep", "conflict", "--remote", "--dry-run", "--json"},
+		map[string]bool{"keep": true, "canonical": true},
+		map[string]bool{"local": true, "remote": true, "force": true, "dry-run": true, "sync": true},
+		false,
+	)
+	if !jsonOut {
+		t.Fatal("expected jsonOut=true")
+	}
+	if !reflect.DeepEqual(pos, []string{"notes.conflict-mac-20261207-100000-abcdef.md"}) {
+		t.Fatalf("unexpected pos: %v", pos)
+	}
+	if !reflect.DeepEqual(flags, []string{"--keep", "conflict", "--remote", "--dry-run"}) {
+		t.Fatalf("unexpected flags: %v", flags)
+	}
+}
