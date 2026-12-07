@@ -209,3 +209,8 @@ All routes require `Authorization: Bearer <token>`; authenticated responses carr
 | `GET /v1/history?path=&seq=[&raw=1]` | ro | Version list or snapshot (`raw=1` streams raw bytes) |
 | `GET /v1/health` | ro | File/version stats, DO SQLite size, R2 capabilities, connected WS clients |
 | `POST /v1/backup[?gc_grace_ms=]` | rw | Run version retention prune, DO pressure version offload, safe R2 blob GC, and optional R2 NDJSON backup (note: NDJSON stores `blob_key` pointers for R2 files, not binary payloads) |
+
+## License
+
+`clanker-drive` is licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE).
+

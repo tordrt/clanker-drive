@@ -1,6 +1,7 @@
 {
   "name": "clanker-drive",
   "version": "0.3.0",
+  "license": "AGPL-3.0-only",
   "description": "clanker-drive: live-synced Markdown drive for AI agents (Cloudflare SQLite Durable Object + single Go daemon & CLI)",
   "type": "module",
   "exports": {
