@@ -46,6 +46,7 @@ type Engine struct {
 	SyncDir          string
 	StateDir         string
 	Device           string
+	ReadOnly         bool
 	MaxSyncFileBytes int64 // 0 = unlimited (follow server max_file_bytes)
 	Manifest         Manifest
 	Skipped          map[string]string
@@ -625,15 +626,17 @@ func (e *Engine) SyncAll(ctx context.Context) (Summary, error) {
 	sum.Merged += len(pullRes.Merged)
 	sum.Conflicts = append(sum.Conflicts, pullRes.Conflicts...)
 
-	pushSum, err := e.PushAll(ctx)
-	if err != nil {
-		return sum, err
+	if !e.ReadOnly {
+		pushSum, err := e.PushAll(ctx)
+		if err != nil {
+			return sum, err
+		}
+		sum.Pushed += pushSum.Pushed
+		sum.Deleted += pushSum.Deleted
+		sum.Pulled += pushSum.Pulled
+		sum.Merged += pushSum.Merged
+		sum.Conflicts = append(sum.Conflicts, pushSum.Conflicts...)
 	}
-	sum.Pushed += pushSum.Pushed
-	sum.Deleted += pushSum.Deleted
-	sum.Pulled += pushSum.Pulled
-	sum.Merged += pushSum.Merged
-	sum.Conflicts = append(sum.Conflicts, pushSum.Conflicts...)
 	sum.LastSeq = e.Manifest.LastSeq
 	if len(e.Skipped) > 0 {
 		sum.Skipped = make(map[string]string, len(e.Skipped))
@@ -1062,8 +1065,9 @@ func (e *Engine) applyRemoteChange(ctx context.Context, root *os.Root, ch client
 		return "", "", true, false, nil
 	}
 
-	// Attempt automatic strict non-overlapping 3-way merge when we have a common ancestor.
-	if tracked && entry.Seq > 0 && local.exactCase && local.isUTF8 && local.size <= MaxMergeBytes &&
+	// Attempt automatic strict non-overlapping 3-way merge when we have a common ancestor
+	// (skipped on read-only drives since the merged result cannot be pushed back).
+	if !e.ReadOnly && tracked && entry.Seq > 0 && local.exactCase && local.isUTF8 && local.size <= MaxMergeBytes &&
 		ch.Size <= MaxMergeBytes && isMergeableText(local.bytes) {
 		ancestor, okAnc, ancErr := e.fetchAncestorBytes(ctx, normPath, entry.Seq, entry.Hash)
 		if ancErr != nil {
@@ -1648,6 +1652,9 @@ func (e *Engine) executeContentMoves(
 
 // PushAll walks SyncDir and pushes all local creations, edits, renames, and deletions.
 func (e *Engine) PushAll(ctx context.Context) (Summary, error) {
+	if e.ReadOnly {
+		return Summary{LastSeq: e.Manifest.LastSeq}, nil
+	}
 	var sum Summary
 	root, err := e.openRoot()
 	if err != nil {
@@ -1833,6 +1840,9 @@ func (e *Engine) PushAll(ctx context.Context) (Summary, error) {
 
 // PushPaths pushes a specific list of relative paths (used by debounced fsnotify events).
 func (e *Engine) PushPaths(ctx context.Context, relPaths []string) (Summary, error) {
+	if e.ReadOnly {
+		return Summary{LastSeq: e.Manifest.LastSeq}, nil
+	}
 	var sum Summary
 	root, err := e.openRoot()
 	if err != nil {

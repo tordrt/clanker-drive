@@ -443,17 +443,18 @@ func cmdConflictsResolve(ctx context.Context, cfg config.Config, args []string, 
 			die(err)
 		}
 		if *syncFlag && !*dryRunFlag {
-			api := requireAuth(cfg)
+			m, api := requireDrive(cfg, "")
 			syncEng, err := kbsync.NewEngine(api, cfg.Dir, cfg.StateDir, cfg.Device)
 			if err != nil {
 				die(err)
 			}
+			syncEng.ReadOnly = m.IsReadOnly()
 			if _, err := syncEng.SyncAllLocked(ctx); err != nil {
 				die(err)
 			}
 		}
 	case "remote":
-		api := requireAuth(cfg)
+		_, api := requireWritableDrive(cfg, "")
 		res, err = kbsync.ResolveRemoteConflict(ctx, api, conflictPath, opts)
 		if err != nil {
 			die(err)

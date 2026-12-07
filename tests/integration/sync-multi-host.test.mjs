@@ -544,19 +544,16 @@ test("multi-host sync: network partition, .clankerignore E2E, 3+ hosts/RO, and S
       diag,
     );
 
-    // Local write on RO host must be rejected by server (403) without crashing host-ro's pull loop.
+    // Local write on RO host must be ignored locally (pull-only mode; no 403 retry loop)
+    // without uploading to the server or disrupting host-ro's pull loop.
     const roPidBeforeWrite = hostRO.pid;
     hostRO.writeFile("multi/ro-local.md", "should not upload\n");
-    await waitUntil(
-      () => /403|forbidden|read-only/i.test(hostRO.readStatus()?.last_error ?? ""),
-      8_000,
-      "host-ro records 403 rejection for local write",
-      diag,
-    );
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal(hostRO.readStatus()?.last_error ?? "", "", "RO host must not enter a 403 error loop on local write");
     const roServerCheck = await fetch(`${baseUrl}/v1/file?path=multi/ro-local.md`, {
       headers: { Authorization: `Bearer ${RO_TOKEN}` },
     });
-    assert.equal(roServerCheck.status, 404, "RO host write must be rejected by server");
+    assert.equal(roServerCheck.status, 404, "RO host write must not be uploaded to server");
 
     hostA.writeFile("multi/after-ro-write.md", "host-ro still pulls\n");
     await waitUntil(

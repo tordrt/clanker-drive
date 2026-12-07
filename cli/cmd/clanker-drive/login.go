@@ -24,13 +24,53 @@ const defaultCloudURL = "https://api.clankerdrive.com"
 func stripControlChars(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+	runes := []rune(s)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		// Strip ANSI CSI (\x1b[...<0x40-0x7e>) and OSC (\x1b]...BEL/ST) sequences.
+		if r == 0x1b && i+1 < len(runes) {
+			next := runes[i+1]
+			if next == '[' {
+				i += 2
+				for i < len(runes) && !(runes[i] >= 0x40 && runes[i] <= 0x7e) {
+					i++
+				}
+				continue
+			}
+			if next == ']' {
+				i += 2
+				for i < len(runes) {
+					if runes[i] == 0x07 {
+						break
+					}
+					if runes[i] == 0x1b && i+1 < len(runes) && runes[i+1] == '\\' {
+						i++
+						break
+					}
+					i++
+				}
+				continue
+			}
+		}
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
 			continue
 		}
 		b.WriteRune(r)
 	}
 	return b.String()
+}
+
+func validateCloudURL(baseURL, candidate, label string) error {
+	if err := client.ValidateBaseURL(candidate); err != nil {
+		return fmt.Errorf("invalid %s returned by server: %w", label, err)
+	}
+	if strings.HasPrefix(strings.ToLower(baseURL), "https://") && !strings.HasPrefix(strings.ToLower(candidate), "https://") {
+		return fmt.Errorf("refusing to downgrade https connection to non-https %s", label)
+	}
+	if !config.SameOrigin(baseURL, candidate) {
+		return fmt.Errorf("refusing cross-origin %s %q (expected origin of %q)", label, stripControlChars(candidate), stripControlChars(baseURL))
+	}
+	return nil
 }
 
 func validateVerifyURL(rawURL string) error {
@@ -60,14 +100,15 @@ func openBrowser(rawURL string) error {
 func cmdLogin(ctx context.Context, cfg config.Config, args []string, globalJSON bool) {
 	flagArgs, _, subJSON := splitArgs(
 		args,
-		map[string]bool{"url": true, "dir": true, "device": true, "drive": true},
+		map[string]bool{"url": true, "dir": true, "root-dir": true, "device": true, "drive": true},
 		map[string]bool{"no-browser": true, "reset-state": true},
 		false,
 	)
 	jsonOut := globalJSON || subJSON
 	fs := flag.NewFlagSet("login", flag.ExitOnError)
 	urlFlag := fs.String("url", defaultCloudURL, "clanker-drive cloud API URL")
-	dirFlag := fs.String("dir", cfg.Dir, "Local sync directory")
+	dirFlag := fs.String("dir", cfg.Dir, "Local sync directory (legacy single-drive mode)")
+	rootDirFlag := fs.String("root-dir", "", "Root directory for multi-drive mounts (default: ~/clanker-drive)")
 	deviceFlag := fs.String("device", cfg.Device, "Device name")
 	driveFlag := fs.String("drive", "", "Optional target drive slug")
 	noBrowser := fs.Bool("no-browser", false, "Do not attempt to open a browser automatically")
@@ -78,16 +119,16 @@ func cmdLogin(ctx context.Context, cfg config.Config, args []string, globalJSON 
 	if baseURL == "" {
 		baseURL = defaultCloudURL
 	}
-	if hasControlChars(baseURL) || hasControlChars(*dirFlag) || hasControlChars(*deviceFlag) {
-		die(errors.New("url, dir, and device must not contain control characters"))
+	if hasControlChars(baseURL) || hasControlChars(*dirFlag) || hasControlChars(*rootDirFlag) || hasControlChars(*deviceFlag) {
+		die(errors.New("url, dir, root-dir, and device must not contain control characters"))
 	}
 	if err := client.ValidateBaseURL(baseURL); err != nil {
 		die(err)
 	}
 
-	// Pre-flight drive-switch guard before starting browser OAuth when the target server URL already differs.
+	// Pre-flight drive-switch guard before starting browser OAuth when the target server URL already differs (legacy single-drive mode).
 	manifestPath := filepath.Join(cfg.StateDir, "manifest.json")
-	if cfg.URL != "" && strings.TrimRight(cfg.URL, "/") != baseURL {
+	if !cfg.IsMultiDrive() && cfg.URL != "" && strings.TrimRight(cfg.URL, "/") != baseURL {
 		if _, statErr := os.Stat(manifestPath); statErr == nil && !*resetState {
 			die(fmt.Errorf("existing sync state at %s belongs to a different drive (%s); re-run with --reset-state to clear local sync state", manifestPath, cfg.URL))
 		}
@@ -173,6 +214,198 @@ func cmdLogin(ctx context.Context, cfg config.Config, args []string, globalJSON 
 		die(errors.New("server returned an empty or invalid access token"))
 	}
 
+	// Account-scoped device token flow (multi-drive SaaS).
+	if strings.EqualFold(strings.TrimSpace(tokenResp.TokenScope), "account") {
+		apiURL := strings.TrimRight(strings.TrimSpace(tokenResp.APIURL), "/")
+		if apiURL == "" {
+			apiURL = baseURL
+		}
+		if err := validateCloudURL(baseURL, apiURL, "api_url"); err != nil {
+			die(err)
+		}
+
+		rootDir := strings.TrimSpace(*rootDirFlag)
+		if rootDir != "" {
+			rootDir = config.ExpandHome(rootDir)
+		} else if cfg.RootDir != "" {
+			rootDir = cfg.RootDir
+		} else {
+			rootDir = config.DefaultMultiDriveRootDir()
+		}
+
+		next := cfg
+		next.URL = ""
+		next.Token = ""
+		next.Dir = ""
+		next.RootDir = rootDir
+		next.Device = deviceName
+		next.StateDir = cfg.StateDir
+		if *resetState {
+			_ = os.Remove(filepath.Join(next.StateDir, "manifest.json"))
+		}
+
+		// If switching cloud accounts or cloud origins, drop previous cloud-inherited mounts
+		// so the new account does not inherit stale drives that fail with access_revoked.
+		accountChanged := cfg.Cloud != nil && (
+			(cfg.Cloud.UserEmail != "" && tokenResp.UserEmail != "" && !strings.EqualFold(cfg.Cloud.UserEmail, tokenResp.UserEmail)) ||
+				(cfg.Cloud.URL != "" && !config.SameOrigin(cfg.Cloud.URL, apiURL)))
+		if accountChanged {
+			var kept []config.DriveMount
+			keptIDs := make(map[string]bool)
+			for _, m := range cfg.Drives {
+				if m.Token != "" && !config.SameOrigin(m.URL, cfg.Cloud.URL) {
+					kept = append(kept, m)
+					keptIDs[m.ID] = true
+				}
+			}
+			next.Drives = kept
+			if !keptIDs[next.DefaultDrive] {
+				next.DefaultDrive = ""
+			}
+		} else {
+			next.Drives = append([]config.DriveMount(nil), cfg.Drives...)
+		}
+
+		next.Cloud = &config.CloudAuth{
+			URL:       apiURL,
+			Token:     tokenResp.AccessToken,
+			DeviceID:  tokenResp.DeviceID,
+			UserEmail: tokenResp.UserEmail,
+		}
+
+		var mountedDrive *config.DriveMount
+		existingDirs := make([]string, 0, len(next.Drives))
+		for _, m := range next.Drives {
+			existingDirs = append(existingDirs, m.Dir)
+		}
+
+		// Auto-mount initial drive returned in tokenResp (if not already mounted).
+		if tokenResp.DriveID != "" {
+			driveURL := strings.TrimRight(strings.TrimSpace(tokenResp.DriveURL), "/")
+			if driveURL == "" {
+				driveURL = apiURL + "/d/" + tokenResp.DriveID
+			}
+			if err := validateCloudURL(apiURL, driveURL, "drive_url"); err != nil {
+				die(err)
+			}
+			slug := tokenResp.DriveSlug
+			if slug == "" {
+				slug = "personal"
+			}
+			alreadyMounted := false
+			for i := range next.Drives {
+				if next.Drives[i].ID == tokenResp.DriveID {
+					next.Drives[i].URL = driveURL
+					next.Drives[i].Slug = slug
+					if tokenResp.DriveName != "" {
+						next.Drives[i].Name = tokenResp.DriveName
+					}
+					mountedDrive = &next.Drives[i]
+					alreadyMounted = true
+					break
+				}
+			}
+			if !alreadyMounted {
+				dir := config.DefaultMountDir(rootDir, slug, tokenResp.DriveID, tokenResp.UserEmail, false, existingDirs)
+				m := config.DriveMount{
+					ID:    tokenResp.DriveID,
+					Slug:  slug,
+					Name:  tokenResp.DriveName,
+					URL:   driveURL,
+					Dir:   dir,
+					Role:  "owner",
+					Scope: "rw",
+				}
+				next.Drives = append(next.Drives, m)
+				mountedDrive = &next.Drives[len(next.Drives)-1]
+			}
+			if next.DefaultDrive == "" {
+				next.DefaultDrive = tokenResp.DriveID
+			}
+		} else if len(next.Drives) == 0 {
+			// Discover drives via GET /v1/drives and mount the first owned drive if available.
+			if listResp, lErr := client.New(apiURL, tokenResp.AccessToken).ListDrives(ctx); lErr == nil {
+				for _, d := range listResp.Drives {
+					if !d.IsShared {
+						driveURL := strings.TrimRight(strings.TrimSpace(d.URL), "/")
+						if err := validateCloudURL(apiURL, driveURL, "drive url"); err != nil {
+							continue
+						}
+						dir := config.DefaultMountDir(rootDir, d.Slug, d.ID, d.OwnerEmail, false, existingDirs)
+						scope := d.Scope
+						if scope == "" {
+							scope = "rw"
+						}
+						m := config.DriveMount{
+							ID:         d.ID,
+							Slug:       d.Slug,
+							Name:       d.Name,
+							URL:        driveURL,
+							Dir:        dir,
+							Role:       d.Role,
+							Scope:      scope,
+							IsShared:   false,
+							OwnerEmail: d.OwnerEmail,
+						}
+						next.Drives = append(next.Drives, m)
+						mountedDrive = &next.Drives[len(next.Drives)-1]
+						next.DefaultDrive = d.ID
+						break
+					}
+				}
+			}
+		}
+
+		if err := config.ValidateMountDirs(next.Drives); err != nil {
+			die(err)
+		}
+		if err := config.Save(next); err != nil {
+			die(err)
+		}
+
+		seededIgnore := false
+		if mountedDrive != nil && !mountedDrive.IsReadOnly() {
+			seededIgnore = seedDefaultIgnoreForMount(mountedDrive.URL, next.EffectiveToken(*mountedDrive), mountedDrive.Dir)
+		}
+		_ = daemon.ReloadIfRunning(next.StateDir)
+
+		if jsonOut {
+			out := map[string]any{
+				"logged_in":            true,
+				"token_scope":          "account",
+				"config_path":          config.ConfigPath(),
+				"api_url":              apiURL,
+				"root_dir":             rootDir,
+				"device":               next.Device,
+				"device_id":            tokenResp.DeviceID,
+				"user_email":           tokenResp.UserEmail,
+				"seeded_clankerignore": seededIgnore,
+			}
+			if mountedDrive != nil {
+				out["drive"] = mountedDrive.Redacted()
+				out["drive_id"] = mountedDrive.ID
+				out["drive_slug"] = mountedDrive.Slug
+				out["dir"] = mountedDrive.Dir
+				out["url"] = mountedDrive.URL
+			}
+			printJSON(out)
+			return
+		}
+
+		fmt.Printf("Logged in as %s (account-scoped device token)\n", stripControlChars(tokenResp.UserEmail))
+		fmt.Printf("  api:      %s\n  root_dir: %s\n  device:   %s\n", stripControlChars(apiURL), rootDir, stripControlChars(next.Device))
+		if mountedDrive != nil {
+			fmt.Printf("  mounted:  %s (%s) -> %s [%s]\n",
+				stripControlChars(mountedDrive.DisplayName()),
+				stripControlChars(mountedDrive.ID),
+				mountedDrive.Dir,
+				stripControlChars(mountedDrive.Scope),
+			)
+		}
+		fmt.Println("  Tip: run 'clanker-drive drives ls' to see owned & shared drives, and 'clanker-drive drives mount <slug>' to sync more.")
+		return
+	}
+
 	driveURL := strings.TrimRight(strings.TrimSpace(tokenResp.DriveURL), "/")
 	if driveURL == "" {
 		driveURL = baseURL
@@ -246,6 +479,12 @@ func cmdLogout(ctx context.Context, cfg config.Config, args []string, globalJSON
 	jsonOut := globalJSON || subJSON
 
 	serverRevoked := false
+	if cfg.Cloud != nil && cfg.Cloud.URL != "" && cfg.Cloud.Token != "" {
+		api := client.New(cfg.Cloud.URL, cfg.Cloud.Token)
+		if err := api.Logout(ctx); err == nil {
+			serverRevoked = true
+		}
+	}
 	if cfg.URL != "" && cfg.Token != "" {
 		api := client.New(cfg.URL, cfg.Token)
 		if err := api.Logout(ctx); err == nil {
@@ -254,13 +493,28 @@ func cmdLogout(ctx context.Context, cfg config.Config, args []string, globalJSON
 	}
 
 	next := cfg
+	clearedCloudToken := ""
+	if next.Cloud != nil {
+		clearedCloudToken = next.Cloud.Token
+		cp := *next.Cloud
+		cp.Token = ""
+		next.Cloud = &cp
+	}
+	clearedLegacyToken := next.Token
 	next.Token = ""
+	if len(next.Drives) > 0 && (clearedCloudToken != "" || clearedLegacyToken != "") {
+		next.Drives = append([]config.DriveMount(nil), next.Drives...)
+		for i := range next.Drives {
+			if (clearedCloudToken != "" && next.Drives[i].Token == clearedCloudToken) ||
+				(clearedLegacyToken != "" && next.Drives[i].Token == clearedLegacyToken) {
+				next.Drives[i].Token = ""
+			}
+		}
+	}
 	if err := config.Save(next); err != nil {
 		die(err)
 	}
-	if daemon.ServiceInstalled() {
-		_ = daemon.RestartIfInstalled(next.StateDir)
-	}
+	_ = daemon.ReloadIfRunning(next.StateDir)
 
 	if jsonOut {
 		printJSON(map[string]any{

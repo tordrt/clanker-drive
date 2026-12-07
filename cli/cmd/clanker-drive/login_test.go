@@ -21,7 +21,7 @@ func TestValidateVerifyURLAndControlChars(t *testing.T) {
 		}
 	}
 
-	if got := stripControlChars("hello\x1b[31m\nworld\x00!"); got != "hello[31mworld!" {
+	if got := stripControlChars("hello\x1b[31m\nworld\x00!"); got != "helloworld!" {
 		t.Fatalf("unexpected stripControlChars output: %q", got)
 	}
 }

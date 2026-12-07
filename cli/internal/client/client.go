@@ -121,8 +121,9 @@ type HealthResponse struct {
 	DirectUploadThresholdBytes int64 `json:"direct_upload_threshold_bytes"`
 	MultipartThresholdBytes    int64 `json:"multipart_threshold_bytes"`
 	MultipartPartSizeBytes     int64 `json:"multipart_part_size_bytes"`
-	MaxFileBytes               int64 `json:"max_file_bytes"`
-	DBSizeBytes                int64 `json:"db_size_bytes"`
+	MaxFileBytes               int64  `json:"max_file_bytes"`
+	DBSizeBytes                int64  `json:"db_size_bytes"`
+	Scope                      string `json:"scope,omitempty"`
 }
 
 type ServerCapabilities struct {
@@ -213,6 +214,15 @@ func IsAuthError(err error) bool {
 	return false
 }
 
+// IsWriteForbiddenError returns true when the server rejected a write because the token is read-only (HTTP 403 forbidden).
+func IsWriteForbiddenError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.Status == http.StatusForbidden && apiErr.Code == "forbidden"
+}
+
 type DeviceAuthRequest struct {
 	DeviceName     string `json:"device_name"`
 	DeviceOS       string `json:"device_os,omitempty"`
@@ -233,12 +243,29 @@ type DeviceAuthResponse struct {
 type DeviceTokenResponse struct {
 	AccessToken string `json:"access_token"`
 	TokenType   string `json:"token_type"`
-	DriveURL    string `json:"drive_url"`
-	DriveID     string `json:"drive_id"`
-	DriveName   string `json:"drive_name"`
-	DriveSlug   string `json:"drive_slug"`
-	DeviceID    string `json:"device_id"`
-	UserEmail   string `json:"user_email"`
+	TokenScope  string `json:"token_scope,omitempty"` // "account" for account-scoped device tokens
+	APIURL      string `json:"api_url,omitempty"`
+	DriveURL    string `json:"drive_url,omitempty"`
+	DriveID     string `json:"drive_id,omitempty"`
+	DriveName   string `json:"drive_name,omitempty"`
+	DriveSlug   string `json:"drive_slug,omitempty"`
+	DeviceID    string `json:"device_id,omitempty"`
+	UserEmail   string `json:"user_email,omitempty"`
+}
+
+type RemoteDrive struct {
+	ID         string `json:"id"`
+	Slug       string `json:"slug"`
+	Name       string `json:"name"`
+	URL        string `json:"url"`
+	Role       string `json:"role"`  // owner | editor | viewer
+	Scope      string `json:"scope"` // rw | ro
+	OwnerEmail string `json:"owner_email,omitempty"`
+	IsShared   bool   `json:"is_shared"`
+}
+
+type ListDrivesResponse struct {
+	Drives []RemoteDrive `json:"drives"`
 }
 
 type WhoamiResponse struct {
@@ -1127,6 +1154,13 @@ func PollDeviceToken(ctx context.Context, baseURL, deviceCode string) (DeviceTok
 		return out, "", fmt.Errorf("decode device token response: %w", err)
 	}
 	return out, "", nil
+}
+
+// ListDrives fetches all drives accessible to an account-scoped device token (GET /v1/drives).
+func (c *Client) ListDrives(ctx context.Context) (ListDrivesResponse, error) {
+	var out ListDrivesResponse
+	err := c.doJSON(ctx, http.MethodGet, "/v1/drives", nil, nil, &out)
+	return out, err
 }
 
 // Whoami returns identity and drive info for hosted tokens (404 on self-hosted servers).

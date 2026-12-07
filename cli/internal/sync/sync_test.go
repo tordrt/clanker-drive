@@ -1838,3 +1838,105 @@ func TestThreeWayMergeFallbacks(t *testing.T) {
 		}
 	})
 }
+
+func TestReadOnlySyncPullsWithoutWrites(t *testing.T) {
+	ms, srv := newMockServer()
+	defer srv.Close()
+
+	// Seed two remote files on server.
+	ms.mu.Lock()
+	ms.seq++
+	rec1 := client.FileRecord{
+		FileMeta: client.FileMeta{Path: "notes/readme.md", Hash: SHA256Hex([]byte("line1\nline2\nline3\n")), Size: 18, Seq: ms.seq},
+		Content:  "line1\nline2\nline3\n",
+	}
+	ms.files[rec1.Path] = rec1
+	ms.recordVersionLocked(rec1)
+
+	ms.seq++
+	rec2 := client.FileRecord{
+		FileMeta: client.FileMeta{Path: "notes/keep.md", Hash: SHA256Hex([]byte("keep me")), Size: 7, Seq: ms.seq},
+		Content:  "keep me",
+	}
+	ms.files[rec2.Path] = rec2
+	ms.recordVersionLocked(rec2)
+	ms.mu.Unlock()
+
+	dir := t.TempDir()
+	state := t.TempDir()
+	eng, err := NewEngine(client.New(srv.URL, "tok"), dir, state, "viewer-mac")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.ReadOnly = true
+
+	// 1. Initial pull downloads both files with 0 writes.
+	sum, err := eng.SyncAll(context.Background())
+	if err != nil {
+		t.Fatalf("initial ro SyncAll failed: %v", err)
+	}
+	if sum.Pulled != 2 || sum.Pushed != 0 {
+		t.Fatalf("expected pulled=2 pushed=0, got %+v", sum)
+	}
+
+	// 2. Viewer edits readme.md, creates a new local file, and deletes keep.md locally.
+	// SyncAll & PushPaths must NOT send any write RPCs.
+	_ = os.WriteFile(filepath.Join(dir, "notes", "readme.md"), []byte("line1-local\nline2\nline3\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "notes", "local-only.md"), []byte("scratch"), 0o644)
+	_ = os.Remove(filepath.Join(dir, "notes", "keep.md"))
+
+	sum2, err := eng.SyncAll(context.Background())
+	if err != nil {
+		t.Fatalf("ro SyncAll after local mutations failed: %v", err)
+	}
+	if sum2.Pushed != 0 || sum2.Deleted != 0 {
+		t.Fatalf("expected zero pushes/deletes in ro mode, got %+v", sum2)
+	}
+	pushSum, err := eng.PushPaths(context.Background(), []string{"notes/readme.md", "notes/local-only.md", "notes/keep.md"})
+	if err != nil {
+		t.Fatalf("ro PushPaths failed: %v", err)
+	}
+	if pushSum.Pushed != 0 || pushSum.Deleted != 0 {
+		t.Fatalf("expected ro PushPaths to be no-op, got %+v", pushSum)
+	}
+
+	// 3. Remote updates readme.md (non-overlapping line 3). In ro mode, 3-way merge is skipped;
+	// viewer's local edit is preserved in a local .conflict-* file and canonical path adopts remote.
+	ms.mu.Lock()
+	ms.seq++
+	rec1v2 := client.FileRecord{
+		FileMeta: client.FileMeta{Path: "notes/readme.md", Hash: SHA256Hex([]byte("line1\nline2\nline3-remote\n")), Size: 25, Seq: ms.seq},
+		Content:  "line1\nline2\nline3-remote\n",
+	}
+	ms.files[rec1v2.Path] = rec1v2
+	ms.recordVersionLocked(rec1v2)
+	ms.mu.Unlock()
+
+	sum3, err := eng.SyncAll(context.Background())
+	if err != nil {
+		t.Fatalf("ro SyncAll on remote update failed: %v", err)
+	}
+	if sum3.Pulled != 1 || sum3.Merged != 0 || len(sum3.Conflicts) != 1 || sum3.Pushed != 0 {
+		t.Fatalf("expected pulled=1 merged=0 conflicts=1 pushed=0, got %+v", sum3)
+	}
+	gotCanon, err := os.ReadFile(filepath.Join(dir, "notes", "readme.md"))
+	if err != nil || string(gotCanon) != "line1\nline2\nline3-remote\n" {
+		t.Fatalf("expected canonical file to match remote, got %q (err=%v)", string(gotCanon), err)
+	}
+	gotConf, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(sum3.Conflicts[0])))
+	if err != nil || string(gotConf) != "line1-local\nline2\nline3\n" {
+		t.Fatalf("expected conflict backup to preserve viewer edit, got %q (err=%v)", string(gotConf), err)
+	}
+
+	ms.mu.Lock()
+	putHits := ms.putHits
+	rawPutHits := ms.rawPutHits
+	commitHits := ms.commitHits
+	moveHits := ms.moveHits
+	ops := append([]string(nil), ms.ops...)
+	ms.mu.Unlock()
+	if putHits != 0 || rawPutHits != 0 || commitHits != 0 || moveHits != 0 || len(ops) != 0 {
+		t.Fatalf("expected zero write RPCs in ro mode, got put=%d raw=%d commit=%d move=%d ops=%v",
+			putHits, rawPutHits, commitHits, moveHits, ops)
+	}
+}

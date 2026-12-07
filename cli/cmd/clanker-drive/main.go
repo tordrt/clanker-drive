@@ -40,14 +40,15 @@ func writeUsage(w io.Writer) {
 	fmt.Fprint(w, `clanker-drive — live-synced drive for AI agents (text + arbitrary files)
 
 Sync & daemon:
-  clanker-drive login [--url URL] [--dir ~/clanker-drive] [--device NAME] [--drive SLUG]
+  clanker-drive login [--url URL] [--root-dir ~/clanker-drive] [--device NAME] [--drive SLUG]
   clanker-drive logout                               Revoke token and clear local credentials
-  clanker-drive whoami                               Show authenticated user, drive, and token scope
+  clanker-drive whoami [--drive SLUG]                Show authenticated user, drive, and token scope
+  clanker-drive drives [ls|mount|unmount]            List, mount, or unmount owned & shared drives
   clanker-drive init [--url URL] [--token TOKEN] [--dir ~/clanker-drive] [--device NAME]
-  clanker-drive sync                                 One-shot two-way sync of ~/clanker-drive
+  clanker-drive sync [--drive SLUG]                  One-shot sync (all mounted drives, or one drive)
   clanker-drive daemon [--log-file FILE]             Run foreground live sync daemon
   clanker-drive daemon install|uninstall|status|logs Manage background daemon service
-  clanker-drive status                               Daemon state, conflicts, skipped files, server health
+  clanker-drive status [--drive SLUG]                Daemon state, conflicts, skipped files, server health
   clanker-drive conflicts [ls|diff|resolve]          List, diff, and resolve .conflict-* files
 
 Files (stateless CLI — works without daemon):
@@ -71,8 +72,10 @@ Meta:
 
 Global options & conventions:
   --json                 Machine-readable JSON output (accepted before or after subcommand)
+  --drive <slug|id>      Select drive in multi-drive mode (or auto-detect from cwd / CLANKER_DRIVE_DRIVE)
   Exit codes             0 ok, 1 error, 2 usage, 3 conflict (409)
   Env vars               CLANKER_DRIVE_URL, CLANKER_DRIVE_TOKEN, CLANKER_DRIVE_DIR,
+                         CLANKER_DRIVE_ROOT_DIR, CLANKER_DRIVE_DRIVE,
                          CLANKER_DRIVE_DEVICE, CLANKER_DRIVE_CONFIG,
                          CLANKER_DRIVE_SKILL_DIR, CLANKER_DRIVE_STATE_DIR
 `)
@@ -84,16 +87,27 @@ func usage() {
 
 var commandValueFlags = map[string]map[string]bool{
 	"init":      {"url": true, "token": true, "dir": true, "device": true},
+	"login":     {"url": true, "dir": true, "root-dir": true, "device": true, "drive": true},
+	"drives":    {"dir": true, "url": true, "token": true},
 	"daemon":    {"log-file": true},
-	"conflicts": {"keep": true, "canonical": true},
-	"read":    {"o": true, "out": true},
-	"cat":     {"o": true, "out": true},
-	"write":   {"file": true, "base-seq": true, "content-type": true},
-	"put":     {"file": true, "base-seq": true, "content-type": true},
-	"patch":   {"old": true, "new": true, "base-seq": true},
-	"search":  {"prefix": true, "limit": true},
-	"history": {"seq": true, "o": true, "out": true},
-	"restore": {"seq": true},
+	"conflicts": {"keep": true, "canonical": true, "drive": true},
+	"read":      {"o": true, "out": true, "drive": true},
+	"cat":       {"o": true, "out": true, "drive": true},
+	"write":     {"file": true, "base-seq": true, "content-type": true, "drive": true},
+	"put":       {"file": true, "base-seq": true, "content-type": true, "drive": true},
+	"patch":     {"old": true, "new": true, "base-seq": true, "drive": true},
+	"search":    {"prefix": true, "limit": true, "drive": true},
+	"history":   {"seq": true, "o": true, "out": true, "drive": true},
+	"restore":   {"seq": true, "drive": true},
+	"sync":      {"drive": true},
+	"status":    {"drive": true},
+	"whoami":    {"drive": true},
+	"ls":        {"drive": true},
+	"tree":      {"drive": true},
+	"rm":        {"drive": true},
+	"delete":    {"drive": true},
+	"mv":        {"drive": true},
+	"move":      {"drive": true},
 }
 
 func wantsHelp(cmd string, args []string) bool {
@@ -118,6 +132,59 @@ func wantsHelp(cmd string, args []string) bool {
 
 func commandHelp(cmd string) (string, bool) {
 	switch cmd {
+	case "login":
+		return `Usage: clanker-drive login [--url URL] [--root-dir ~/clanker-drive] [--device NAME] [--drive SLUG] [--no-browser] [--reset-state] [--json]
+
+Sign in to Clanker Drive Cloud (or a compatible OAuth Device Flow server) using
+an account-scoped device token and auto-mount your default drive.
+
+Flags:
+  --url URL        API base URL (default: https://api.clankerdrive.com)
+  --root-dir PATH  Root directory for multi-drive mounts (default: ~/clanker-drive)
+  --dir PATH       Local sync directory (legacy single-drive servers)
+  --device NAME    Device name for conflict files
+  --drive SLUG     Drive slug to bind (legacy single-drive servers)
+  --no-browser     Do not automatically open the verification URL
+  --reset-state    Clear existing local manifest state before switching drives
+  --json           Output JSON
+`, true
+	case "logout":
+		return `Usage: clanker-drive logout [--json]
+
+Revoke the local device token on the server and clear stored credentials.
+
+Flags:
+  --json           Output JSON
+`, true
+	case "whoami":
+		return `Usage: clanker-drive whoami [--drive <slug|id>] [--json]
+
+Show the active drive URL, token scope, device name, and server health.
+
+Flags:
+  --drive SLUG|ID  Target a specific mounted drive
+  --json           Output JSON
+`, true
+	case "drives":
+		return `Usage:
+  clanker-drive drives [ls] [--json]
+  clanker-drive drives mount <slug|id> [--dir PATH] [--ro] [--no-sync] [--json]
+  clanker-drive drives mount <slug> --url URL --token TOKEN [--dir PATH] [--ro] [--no-sync] [--json]
+  clanker-drive drives unmount <slug|id> [--purge-local] [--json]
+
+List, mount, or unmount owned and shared drives for multi-drive sync.
+Owned drives mount under ~/clanker-drive/<slug>/; shared drives mount under
+~/clanker-drive/shared/<slug>/ (auto-disambiguated on slug collisions).
+
+Flags:
+  --dir PATH       Override local mount directory
+  --url URL        Manual drive URL (for self-hosted or agent-token drives)
+  --token TOKEN    Manual drive bearer token
+  --ro             Mount read-only (pull-only)
+  --no-sync        Skip initial sync after mounting
+  --purge-local    Also delete local synced files when unmounting
+  --json           Output JSON
+`, true
 	case "init":
 		return `Usage: clanker-drive init --url URL --token TOKEN [--dir ~/clanker-drive] [--device NAME] [--json]
 
@@ -485,11 +552,102 @@ func die(err error) {
 }
 
 func requireAuth(cfg config.Config) *client.Client {
-	if cfg.URL == "" || cfg.Token == "" {
-		fmt.Fprintln(os.Stderr, "error: CLANKER_DRIVE_URL and CLANKER_DRIVE_TOKEN not configured (run 'clanker-drive init' or set env vars)")
+	_, api := requireDrive(cfg, "")
+	return api
+}
+
+func requireDrive(cfg config.Config, driveSelector string) (config.DriveMount, *client.Client) {
+	cwd, _ := os.Getwd()
+	m, err := cfg.ResolveMount(driveSelector, cwd)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
-	return client.New(cfg.URL, cfg.Token)
+	if m.URL == "" || m.Token == "" {
+		fmt.Fprintln(os.Stderr, "error: drive URL and token not configured (run 'clanker-drive login' or 'clanker-drive init')")
+		os.Exit(1)
+	}
+	return m, client.New(m.URL, m.Token)
+}
+
+func requireWritableDrive(cfg config.Config, driveSelector string) (config.DriveMount, *client.Client) {
+	m, api := requireDrive(cfg, driveSelector)
+	if m.IsReadOnly() {
+		fmt.Fprintf(os.Stderr, "error: drive %q is read-only (viewer); write operations are not allowed\n", m.DisplayName())
+		os.Exit(1)
+	}
+	return m, api
+}
+
+var driveFlagValueSkip = map[string]map[string]bool{
+	"patch":     {"old": true, "new": true, "expected-sha": true, "expected-etag": true},
+	"write":     {"file": true, "expected-sha": true, "expected-etag": true},
+	"put":       {"file": true, "expected-sha": true, "expected-etag": true},
+	"read":      {"out": true, "max-bytes": true},
+	"cat":       {"out": true, "max-bytes": true},
+	"search":    {"limit": true, "prefix": true},
+	"history":   {"limit": true},
+	"restore":   {"seq": true},
+	"conflicts": {"source": true, "prefix": true, "strategy": true, "canonical": true},
+	"init":      {"url": true, "token": true, "dir": true, "device": true},
+	"upgrade":   {"version": true, "url": true},
+}
+
+// extractDriveFlag strips --drive <val> / --drive=<val> from args (stopping at --),
+// skipping values of known value-taking flags for cmd.
+func extractDriveFlag(cmd string, args []string) (drive string, remaining []string) {
+	valueFlags := driveFlagValueSkip[cmd]
+	afterDashDash := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if afterDashDash {
+			remaining = append(remaining, a)
+			continue
+		}
+		if a == "--" {
+			afterDashDash = true
+			remaining = append(remaining, a)
+			continue
+		}
+		if a == "--drive" || a == "-drive" {
+			if i+1 < len(args) {
+				i++
+				drive = args[i]
+				continue
+			}
+		}
+		if strings.HasPrefix(a, "--drive=") {
+			drive = a[len("--drive="):]
+			continue
+		}
+		if strings.HasPrefix(a, "-drive=") {
+			drive = a[len("-drive="):]
+			continue
+		}
+		remaining = append(remaining, a)
+		if len(valueFlags) > 0 && strings.HasPrefix(a, "-") && !strings.Contains(a, "=") {
+			name := strings.TrimLeft(a, "-")
+			if valueFlags[name] && i+1 < len(args) {
+				i++
+				remaining = append(remaining, args[i])
+			}
+		}
+	}
+	return drive, remaining
+}
+
+func scopedDriveConfig(cfg config.Config, m config.DriveMount) config.Config {
+	cp := cfg
+	tok := cfg.EffectiveToken(m)
+	m.Token = tok
+	cp.URL = m.URL
+	cp.Token = tok
+	cp.Dir = m.Dir
+	cp.StateDir = cfg.DriveStateDir(m)
+	cp.Drives = []config.DriveMount{m}
+	cp.DefaultDrive = m.ID
+	cp.Cloud = nil
+	return cp
 }
 
 func maybeHintUpgrade(api *client.Client) {
@@ -511,12 +669,32 @@ func main() {
 		}
 	}
 
-	// Strip leading --json before the subcommand; subcommands parse trailing --json safely.
+	// Strip leading --json and --drive before the subcommand; subcommands parse trailing flags safely.
 	rawArgs := os.Args[1:]
 	globalJSON := false
-	for len(rawArgs) > 0 && (rawArgs[0] == "--json" || rawArgs[0] == "-json") {
-		globalJSON = true
-		rawArgs = rawArgs[1:]
+	globalDrive := ""
+	for len(rawArgs) > 0 {
+		if rawArgs[0] == "--json" || rawArgs[0] == "-json" {
+			globalJSON = true
+			rawArgs = rawArgs[1:]
+			continue
+		}
+		if (rawArgs[0] == "--drive" || rawArgs[0] == "-drive") && len(rawArgs) > 1 {
+			globalDrive = rawArgs[1]
+			rawArgs = rawArgs[2:]
+			continue
+		}
+		if strings.HasPrefix(rawArgs[0], "--drive=") {
+			globalDrive = rawArgs[0][len("--drive="):]
+			rawArgs = rawArgs[1:]
+			continue
+		}
+		if strings.HasPrefix(rawArgs[0], "-drive=") {
+			globalDrive = rawArgs[0][len("-drive="):]
+			rawArgs = rawArgs[1:]
+			continue
+		}
+		break
 	}
 	if len(rawArgs) == 0 {
 		usage()
@@ -576,66 +754,78 @@ func main() {
 		die(err)
 	}
 
+	if cmd != "login" && cmd != "drives" {
+		var subDrive string
+		subDrive, rest = extractDriveFlag(cmd, rest)
+		if subDrive != "" {
+			globalDrive = subDrive
+		}
+	}
+
 	switch cmd {
 	case "login":
+		if globalDrive != "" {
+			rest = append([]string{"--drive", globalDrive}, rest...)
+		}
 		cmdLogin(ctx, cfg, rest, globalJSON)
 	case "logout":
 		cmdLogout(ctx, cfg, rest, globalJSON)
+	case "drives":
+		cmdDrives(ctx, cfg, rest, globalJSON)
 	case "whoami":
-		api := requireAuth(cfg)
-		cmdWhoami(ctx, cfg, api, rest, globalJSON)
+		m, api := requireDrive(cfg, globalDrive)
+		cmdWhoami(ctx, scopedDriveConfig(cfg, m), api, rest, globalJSON)
 	case "init":
 		cmdInit(cfg, rest, globalJSON)
 	case "sync":
 		_, _, subJSON := splitArgs(rest, nil, nil, false)
-		api := requireAuth(cfg)
-		cmdSync(ctx, cfg, api, globalJSON || subJSON)
-		maybeHintUpgrade(api)
+		cmdSyncMulti(ctx, cfg, globalDrive, globalJSON || subJSON)
 	case "daemon":
 		cmdDaemon(ctx, cfg, rest, globalJSON)
 	case "status":
 		_, _, subJSON := splitArgs(rest, nil, nil, false)
-		cmdStatus(ctx, cfg, globalJSON || subJSON)
+		cmdStatusMulti(ctx, cfg, globalDrive, globalJSON || subJSON)
 	case "conflicts":
-		cmdConflicts(ctx, cfg, rest, globalJSON)
+		m, _ := requireDrive(cfg, globalDrive)
+		cmdConflicts(ctx, scopedDriveConfig(cfg, m), rest, globalJSON)
 	case "ls", "tree":
-		api := requireAuth(cfg)
+		_, api := requireDrive(cfg, globalDrive)
 		cmdLS(ctx, api, rest, globalJSON)
 		maybeHintUpgrade(api)
 	case "read", "cat":
-		api := requireAuth(cfg)
+		_, api := requireDrive(cfg, globalDrive)
 		cmdRead(ctx, api, rest, globalJSON)
 		maybeHintUpgrade(api)
 	case "write", "put":
-		api := requireAuth(cfg)
-		cmdWrite(ctx, cfg, api, rest, globalJSON)
+		m, api := requireWritableDrive(cfg, globalDrive)
+		cmdWrite(ctx, scopedDriveConfig(cfg, m), api, rest, globalJSON)
 		maybeHintUpgrade(api)
 	case "patch":
-		api := requireAuth(cfg)
+		_, api := requireWritableDrive(cfg, globalDrive)
 		cmdPatch(ctx, api, rest, globalJSON)
 		maybeHintUpgrade(api)
 	case "rm", "delete":
-		api := requireAuth(cfg)
+		_, api := requireWritableDrive(cfg, globalDrive)
 		cmdRM(ctx, api, rest, globalJSON)
 		maybeHintUpgrade(api)
 	case "mv", "move":
-		api := requireAuth(cfg)
+		_, api := requireWritableDrive(cfg, globalDrive)
 		cmdMV(ctx, api, rest, globalJSON)
 		maybeHintUpgrade(api)
 	case "search":
-		api := requireAuth(cfg)
+		_, api := requireDrive(cfg, globalDrive)
 		cmdSearch(ctx, api, rest, globalJSON)
 		maybeHintUpgrade(api)
 	case "history":
-		api := requireAuth(cfg)
+		_, api := requireDrive(cfg, globalDrive)
 		cmdHistory(ctx, api, rest, globalJSON)
 		maybeHintUpgrade(api)
 	case "restore":
-		api := requireAuth(cfg)
+		_, api := requireWritableDrive(cfg, globalDrive)
 		cmdRestore(ctx, api, rest, globalJSON)
 		maybeHintUpgrade(api)
 	case "upgrade":
-		api := requireAuth(cfg)
+		_, api := requireDrive(cfg, globalDrive)
 		cmdUpgrade(ctx, cfg, api, rest, globalJSON)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", cmd)
@@ -698,23 +888,27 @@ func cmdInit(cfg config.Config, args []string, globalJSON bool) {
 }
 
 func seedDefaultIgnoreIfFresh(cfg config.Config) bool {
-	if cfg.Dir == "" {
+	return seedDefaultIgnoreForMount(cfg.URL, cfg.Token, cfg.Dir)
+}
+
+func seedDefaultIgnoreForMount(url, token, dir string) bool {
+	if dir == "" || url == "" || token == "" {
 		return false
 	}
-	ignorePath := filepath.Join(cfg.Dir, kbsync.IgnoreFileName)
+	ignorePath := filepath.Join(dir, kbsync.IgnoreFileName)
 	if _, err := os.Lstat(ignorePath); err == nil {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	h, err := client.New(cfg.URL, cfg.Token).Health(ctx)
-	if err != nil || h.LatestSeq != 0 {
+	h, err := client.New(url, token).Health(ctx)
+	if err != nil || h.LatestSeq != 0 || strings.EqualFold(h.Scope, "ro") {
 		return false
 	}
-	if err := os.MkdirAll(cfg.Dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return false
 	}
-	root, err := os.OpenRoot(cfg.Dir)
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return false
 	}
@@ -741,22 +935,97 @@ func seedDefaultIgnoreIfFresh(cfg config.Config) bool {
 	return true
 }
 
-func cmdSync(ctx context.Context, cfg config.Config, api *client.Client, jsonOut bool) {
-	engine, err := kbsync.NewEngine(api, cfg.Dir, cfg.StateDir, cfg.Device)
+func syncSingleMount(ctx context.Context, cfg config.Config, m config.DriveMount) (kbsync.Summary, *client.Client, error) {
+	api := client.New(m.URL, m.Token)
+	engine, err := kbsync.NewEngine(api, m.Dir, cfg.DriveStateDir(m), cfg.Device)
 	if err != nil {
-		die(err)
+		return kbsync.Summary{}, api, err
 	}
-	engine.MaxSyncFileBytes = cfg.EffectiveMaxSyncFileBytes()
+	engine.MaxSyncFileBytes = cfg.EffectiveMaxSyncFileBytesFor(m)
+	engine.ReadOnly = m.IsReadOnly()
+	if !engine.ReadOnly {
+		hCtx, hCancel := context.WithTimeout(ctx, 5*time.Second)
+		if h, hErr := api.Health(hCtx); hErr == nil && strings.EqualFold(h.Scope, "ro") {
+			engine.ReadOnly = true
+		}
+		hCancel()
+	}
 	sum, err := engine.SyncAllLocked(ctx)
-	if err != nil {
-		die(err)
-	}
-	if jsonOut {
-		printJSON(sum)
+	return sum, api, err
+}
+
+func cmdSyncMulti(ctx context.Context, cfg config.Config, driveSelector string, jsonOut bool) {
+	if driveSelector != "" || !cfg.IsMultiDrive() {
+		m, _ := requireDrive(cfg, driveSelector)
+		sum, api, err := syncSingleMount(ctx, cfg, m)
+		if err != nil {
+			die(err)
+		}
+		maybeHintUpgrade(api)
+		if jsonOut {
+			printJSON(sum)
+			return
+		}
+		printSyncSummary(m.Dir, sum)
 		return
 	}
+
+	mounts := cfg.EffectiveMounts()
+	if len(mounts) == 0 {
+		die(errors.New("no drives mounted (run 'clanker-drive drives ls' and 'clanker-drive drives mount <slug>')"))
+	}
+	type driveSyncOut struct {
+		ID      string         `json:"id"`
+		Slug    string         `json:"slug"`
+		Dir     string         `json:"dir"`
+		Scope   string         `json:"scope,omitempty"`
+		Summary kbsync.Summary `json:"summary"`
+		Error   string         `json:"error,omitempty"`
+	}
+	var results []driveSyncOut
+	var firstAPI *client.Client
+	hadErr := false
+	for _, m := range mounts {
+		if m.Paused {
+			continue
+		}
+		sum, api, err := syncSingleMount(ctx, cfg, m)
+		if firstAPI == nil {
+			firstAPI = api
+		}
+		res := driveSyncOut{
+			ID:      m.ID,
+			Slug:    m.Slug,
+			Dir:     m.Dir,
+			Scope:   m.Scope,
+			Summary: sum,
+		}
+		if err != nil {
+			res.Error = err.Error()
+			hadErr = true
+			if !jsonOut {
+				fmt.Fprintf(os.Stderr, "error syncing %s (%s): %s\n",
+					stripControlChars(m.DisplayName()), stripControlChars(m.Dir), stripControlChars(err.Error()))
+			}
+		} else if !jsonOut {
+			printSyncSummary(m.Dir, sum)
+		}
+		results = append(results, res)
+	}
+	if firstAPI != nil {
+		maybeHintUpgrade(firstAPI)
+	}
+	if jsonOut {
+		printJSON(map[string]any{"drives": results})
+	}
+	if hadErr {
+		os.Exit(1)
+	}
+}
+
+func printSyncSummary(dir string, sum kbsync.Summary) {
 	fmt.Printf("Synced %s (seq %d): pulled %d, pushed %d, deleted %d",
-		cfg.Dir, sum.LastSeq, sum.Pulled, sum.Pushed, sum.Deleted)
+		dir, sum.LastSeq, sum.Pulled, sum.Pushed, sum.Deleted)
 	if sum.Merged > 0 {
 		fmt.Printf(", merged %d", sum.Merged)
 	}
@@ -786,8 +1055,8 @@ func cmdDaemon(ctx context.Context, cfg config.Config, args []string, globalJSON
 	}
 	switch posArgs[0] {
 	case "install":
-		if cfg.URL == "" || cfg.Token == "" {
-			fmt.Fprintln(os.Stderr, "error: configure CLANKER_DRIVE_URL and CLANKER_DRIVE_TOKEN first (run 'clanker-drive init')")
+		if len(cfg.EffectiveMounts()) == 0 {
+			fmt.Fprintln(os.Stderr, "error: no drives configured (run 'clanker-drive login' or 'clanker-drive init' first)")
 			os.Exit(1)
 		}
 		if err := daemon.InstallService(cfg); err != nil {
@@ -818,7 +1087,23 @@ func cmdDaemon(ctx context.Context, cfg config.Config, args []string, globalJSON
 			stateStr = "not running (stale pid)"
 		}
 		fmt.Printf("Daemon status:     %s (pid %d)\n", stateStr, st.PID)
-		fmt.Printf("Sync dir:          %s (seq %d)\n", st.Dir, st.LastSeq)
+		if len(st.Drives) > 0 {
+			fmt.Printf("Mounted drives (%d):\n", len(st.Drives))
+			for _, ds := range st.Drives {
+				scope := ds.Scope
+				if scope == "" {
+					scope = "rw"
+				}
+				fmt.Printf("  - %s [%s] %s | %s (seq %d)",
+					stripControlChars(ds.Slug), stripControlChars(scope), stripControlChars(ds.State), stripControlChars(ds.Dir), ds.LastSeq)
+				if ds.LastError != "" {
+					fmt.Printf(" | err: %s", stripControlChars(ds.LastError))
+				}
+				fmt.Println()
+			}
+		} else {
+			fmt.Printf("Sync dir:          %s (seq %d)\n", st.Dir, st.LastSeq)
+		}
 		if st.LastSyncAt != "" {
 			fmt.Printf("Last sync:         %s\n", st.LastSyncAt)
 		}
@@ -852,8 +1137,111 @@ func cmdDaemon(ctx context.Context, cfg config.Config, args []string, globalJSON
 	}
 }
 
-func cmdStatus(ctx context.Context, cfg config.Config, jsonOut bool) {
+func cmdStatusMulti(ctx context.Context, cfg config.Config, driveSelector string, jsonOut bool) {
+	if driveSelector != "" {
+		m, _ := requireDrive(cfg, driveSelector)
+		cmdStatusSingle(ctx, scopedDriveConfig(cfg, m), cfg.StateDir, jsonOut)
+		return
+	}
+	if !cfg.IsMultiDrive() {
+		cmdStatusSingle(ctx, cfg, cfg.StateDir, jsonOut)
+		return
+	}
+
 	st, hasStatus := daemon.ReadStatus(cfg.StateDir)
+	running := hasStatus && st.State != "stopped" && daemon.IsPIDAlive(st.PID)
+	mounts := cfg.EffectiveMounts()
+
+	type mountStatus struct {
+		ID           string            `json:"id"`
+		Slug         string            `json:"slug"`
+		Name         string            `json:"name,omitempty"`
+		Role         string            `json:"role,omitempty"`
+		Scope        string            `json:"scope,omitempty"`
+		IsShared     bool              `json:"is_shared,omitempty"`
+		Dir          string            `json:"dir"`
+		URL          string            `json:"url"`
+		LocalSeq     int64             `json:"local_seq"`
+		TrackedFiles int               `json:"tracked_files"`
+		Conflicts    []string          `json:"conflicts,omitempty"`
+		DaemonDrive  *daemon.DriveStatus `json:"daemon_drive,omitempty"`
+	}
+	var outMounts []mountStatus
+	for _, m := range mounts {
+		dStateDir := cfg.DriveStateDir(m)
+		man, _ := kbsync.LoadManifest(dStateDir)
+		var conflicts []string
+		if _, err := os.Stat(m.Dir); err == nil {
+			if eng, err := kbsync.NewEngine(nil, m.Dir, dStateDir, cfg.Device); err == nil {
+				conflicts = eng.ListConflicts()
+			}
+		}
+		ms := mountStatus{
+			ID:           m.ID,
+			Slug:         m.Slug,
+			Name:         m.Name,
+			Role:         m.Role,
+			Scope:        m.Scope,
+			IsShared:     m.IsShared,
+			Dir:          m.Dir,
+			URL:          m.URL,
+			LocalSeq:     man.LastSeq,
+			TrackedFiles: len(man.Files),
+			Conflicts:    conflicts,
+		}
+		if hasStatus {
+			if ds, ok := st.Drives[config.SanitizeDriveKey(m.ID, m.Slug)]; ok {
+				cp := ds
+				ms.DaemonDrive = &cp
+			}
+		}
+		outMounts = append(outMounts, ms)
+	}
+
+	if jsonOut {
+		printJSON(map[string]any{
+			"version":          version,
+			"root_dir":         cfg.EffectiveRootDir(),
+			"daemon_installed": daemon.ServiceInstalled(),
+			"daemon_running":   running,
+			"daemon_status":    st,
+			"drives":           outMounts,
+		})
+		return
+	}
+
+	fmt.Printf("clanker-drive v%s | root: %s | %d mounted drive(s)\n", version, cfg.EffectiveRootDir(), len(outMounts))
+	if running {
+		fmt.Printf("daemon: running (%s, pid %d)\n", st.State, st.PID)
+	} else {
+		fmt.Printf("daemon: stopped (service installed: %v)\n", daemon.ServiceInstalled())
+	}
+	for _, ms := range outMounts {
+		scope := ms.Scope
+		if scope == "" {
+			scope = "rw"
+		}
+		label := ms.Slug
+		if ms.IsShared {
+			label = "shared/" + label
+		}
+		dState := "idle"
+		if ms.DaemonDrive != nil {
+			dState = ms.DaemonDrive.State
+		}
+		fmt.Printf("  %-22s [%s] %-12s seq %-6d (%d files)  %s\n",
+			stripControlChars(label), stripControlChars(scope), stripControlChars(dState), ms.LocalSeq, ms.TrackedFiles, stripControlChars(ms.Dir))
+		if ms.DaemonDrive != nil && ms.DaemonDrive.LastError != "" {
+			fmt.Printf("    error: %s\n", stripControlChars(ms.DaemonDrive.LastError))
+		}
+		for _, c := range ms.Conflicts {
+			fmt.Printf("    conflict: %s\n", stripControlChars(c))
+		}
+	}
+}
+
+func cmdStatusSingle(ctx context.Context, cfg config.Config, daemonStateDir string, jsonOut bool) {
+	st, hasStatus := daemon.ReadStatus(daemonStateDir)
 	running := hasStatus && st.State != "stopped" && daemon.IsPIDAlive(st.PID)
 	m, _ := kbsync.LoadManifest(cfg.StateDir)
 

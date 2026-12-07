@@ -11,9 +11,14 @@ import (
 
 const MaxLogBytes = 5 * 1024 * 1024 // 5 MiB
 
-type Status struct {
-	PID          int               `json:"pid"`
-	State        string            `json:"state"` // starting | connected | reconnecting | stopped
+type DriveStatus struct {
+	ID           string            `json:"id,omitempty"`
+	Slug         string            `json:"slug,omitempty"`
+	Name         string            `json:"name,omitempty"`
+	Role         string            `json:"role,omitempty"`
+	Scope        string            `json:"scope,omitempty"` // rw | ro
+	IsShared     bool              `json:"is_shared,omitempty"`
+	State        string            `json:"state"` // starting | connected | reconnecting | auth_error | access_revoked | stopped
 	URL          string            `json:"url"`
 	Dir          string            `json:"dir"`
 	LastSyncAt   string            `json:"last_sync_at,omitempty"`
@@ -22,6 +27,20 @@ type Status struct {
 	SkippedFiles map[string]string `json:"skipped_files,omitempty"`
 	LastError    string            `json:"last_error,omitempty"`
 	UpdatedAt    string            `json:"updated_at"`
+}
+
+type Status struct {
+	PID          int                    `json:"pid"`
+	State        string                 `json:"state"` // starting | connected | reconnecting | auth_error | stopped
+	URL          string                 `json:"url,omitempty"`
+	Dir          string                 `json:"dir,omitempty"`
+	LastSyncAt   string                 `json:"last_sync_at,omitempty"`
+	LastSeq      int64                  `json:"last_seq"`
+	Conflicts    []string               `json:"conflicts,omitempty"`
+	SkippedFiles map[string]string      `json:"skipped_files,omitempty"`
+	LastError    string                 `json:"last_error,omitempty"`
+	Drives       map[string]DriveStatus `json:"drives,omitempty"`
+	UpdatedAt    string                 `json:"updated_at"`
 }
 
 func StatusPath(stateDir string) string {
