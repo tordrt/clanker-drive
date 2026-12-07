@@ -127,7 +127,8 @@ The installer detects your OS/arch, downloads `/bin/<os>-<arch>` (verified via `
 
 ## Sync behavior & guarantees
 
-- **Pure folder:** `~/clanker-drive` contains only your files. Sync state (`manifest.json`, `status.json`, `sync.lock`, `daemon.lock`, `daemon.log`) lives in `~/.local/state/clanker-drive/` (`%LOCALAPPDATA%\clanker-drive\state` on Windows).
+- **Pure folder:** `~/clanker-drive` (single-drive, or `~/clanker-drive/<slug>` & `~/clanker-drive/shared/<slug>` in multi-drive mode) contains only your files. Sync state (`manifest.json`, `status.json`, `sync.lock`, `daemon.lock`, `daemon.log`) lives in `~/.local/state/clanker-drive/` (`%LOCALAPPDATA%\clanker-drive\state` on Windows), with per-drive manifests isolated under `drives/<drive_id>/` in multi-drive mode.
+- **Multi-drive & read-only sync:** A single `clanker-drive daemon` can supervise multiple drives (multiple self-hosted Workers and/or hosted personal + shared drives) and reloads mounts live on `SIGHUP`. Drives with a `scope: "ro"` token or `--ro` mount run pull-only (no `fsnotify` watcher, no 403 push retries) and preserve local edits as `.conflict-*` files.
 - **Root-confined I/O:** All local sync reads, writes, renames, and deletes run through Go's `*os.Root` (`os.OpenRoot`) with symlink and path-traversal protection.
 - **Notify-only WebSocket + HTTP/2 sync:** WebSocket Hibernation carries only tiny ~100-byte `{type: "change", seq, ...}` hints (keeping idle DO cost ~$0); actual pulls use byte-paginated `GET /v1/changes?since=` and pushes use HTTP `PUT`/`DELETE`/`POST` over HTTP/2.
 - **Lossless conflicts:** If two machines edit the same file while offline, the local copy is saved to `<stem>.conflict-<device>-<YYYYMMDD-HHMMSS>-<hash6><ext>` (synced to all devices) and the canonical remote version is applied. All historical versions are also kept in `file_versions` (30-day + min 50 versions/path retention).
@@ -136,15 +137,21 @@ The installer detects your OS/arch, downloads `/bin/<os>-<arch>` (verified via `
 
 ## CLI
 
-Add `--json` to any command. Exit codes: `0` ok, `1` error, `2` usage, `3` conflict (`409`).
+Add `--json` to any command, and `--drive <slug|id>` when targeting a specific mounted drive (or run inside its local folder to auto-detect). Exit codes: `0` ok, `1` error, `2` usage, `3` conflict (`409`).
 
 ```text
-Sync & daemon:
+Auth, drives & daemon:
   clanker-drive init [--url URL] [--token TOKEN] [--dir ~/clanker-drive] [--device NAME]
-  clanker-drive sync                                 One-shot two-way sync of ~/clanker-drive
+  clanker-drive login [--url URL] [--root-dir ~/clanker-drive] [--device NAME]
+  clanker-drive logout | whoami
+  clanker-drive drives [ls]                          List available & mounted drives
+  clanker-drive drives mount <slug|id> [--dir PATH] [--ro] [--no-sync]
+  clanker-drive drives mount <slug> --url URL --token TOKEN [--dir PATH] [--ro]
+  clanker-drive drives unmount <slug|id> [--purge-local]
+  clanker-drive sync [--drive <slug|id>]             One-shot sync (all mounts or one drive)
   clanker-drive daemon                               Run foreground live sync daemon
   clanker-drive daemon install|uninstall|status|logs Manage launchd / systemd --user / Task Scheduler service
-  clanker-drive status                               Daemon state, conflicts, skipped files, server health
+  clanker-drive status [--drive <slug|id>]           Daemon state, conflicts, skipped files, server health
 
 Files (stateless — works without daemon):
   clanker-drive ls [prefix]                          List live files
@@ -207,7 +214,7 @@ All routes require `Authorization: Bearer <token>`; authenticated responses carr
 | `POST /v1/move` | rw | Atomic rename `{from, to, base_seq?}` (metadata-only for R2) |
 | `GET /v1/search?q=&prefix=&limit=` | ro | Auto-quoted FTS5 + substring fallback (full text for inline, path for R2) |
 | `GET /v1/history?path=&seq=[&raw=1]` | ro | Version list or snapshot (`raw=1` streams raw bytes) |
-| `GET /v1/health` | ro | File/version stats, DO SQLite size, R2 capabilities, connected WS clients |
+| `GET /v1/health` | ro | File/version stats, DO SQLite size, R2 capabilities, token `scope`, connected WS clients |
 | `POST /v1/backup[?gc_grace_ms=]` | rw | Run version retention prune, DO pressure version offload, safe R2 blob GC, and optional R2 NDJSON backup (note: NDJSON stores `blob_key` pointers for R2 files, not binary payloads) |
 
 ## License

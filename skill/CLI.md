@@ -1,12 +1,13 @@
 # Clanker Drive CLI
 
-Use the `clanker-drive` CLI when `~/clanker-drive` is not present locally (stateless/remote machines, containers, CI), or for version history, restores, sync status, and daemon management.
+Use the `clanker-drive` CLI when `~/clanker-drive` is not present locally (stateless/remote machines, containers, CI), or for multi-drive management, version history, restores, sync status, and daemon management.
 
 The CLI is self-documenting — run `clanker-drive --help` or `clanker-drive <cmd> --help` for full flags, env vars, and examples.
 
 ## Quick Commands
 
 ```sh
+clanker-drive drives [ls|mount|unmount]             # list, mount (cloud or --url/--token), or unmount drives
 clanker-drive ls [prefix] [-l]                      # list files
 clanker-drive search "<query>" [--prefix P]         # full-text (text) + path (binaries)
 clanker-drive read <path> [-o FILE]                 # print text or download binary
@@ -26,4 +27,5 @@ clanker-drive status                                # sync/daemon state, conflic
 - **Exit codes:** `0` ok, `1` error, `2` usage, `3` conflict (`409`, e.g. stale `--base-seq` or case collision).
 - **Binary files:** Use `read -o <file>` to download and `write --file <file>` to upload.
 - **Safe edits:** `patch` requires `--old` to match uniquely; `write`/`patch` accept `--base-seq N` for optimistic locking.
+- **Multi-drive & read-only:** Pass `--drive <slug|id>` (e.g. `--drive shared/team`) or run inside a mounted drive's folder to auto-select it. Read-only (`ro`) mounts pull cleanly and reject CLI write commands.
 - **Auth & config:** Uses `~/.config/clanker-drive/config.json`, overridden by `CLANKER_DRIVE_URL` and `CLANKER_DRIVE_TOKEN`.
