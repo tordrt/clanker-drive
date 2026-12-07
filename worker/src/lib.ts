@@ -1,18 +1,23 @@
 import type { Env } from "./env.d.ts";
-import { authenticate, parseTokens, type Principal } from "./auth.ts";
+import { authenticate, parseTokens, sha256Hex, type Principal } from "./auth.ts";
 import { ClankerDriveDO, type DoResult, type FileRecord, type UploadSession } from "./drive-do.ts";
-import { handleMcpPayload, SUPPORTED_PROTOCOL_VERSIONS, type McpBackend } from "./mcp.ts";
+import { handleMcpPayload, isTextLikeContentType, SUPPORTED_PROTOCOL_VERSIONS, type McpBackend } from "./mcp.ts";
 import {
   DEFAULT_BINARY_CONTENT_TYPE,
   DEFAULT_DIRECT_MAX_FILE_BYTES,
+  DEFAULT_INLINE_MAX_BYTES,
   DEFAULT_MULTIPART_PART_SIZE_BYTES,
   DEFAULT_MULTIPART_THRESHOLD_BYTES,
-  DEFAULT_PRESSURE_BYTES,
   DEFAULT_TEXT_CONTENT_TYPE,
+  DEFAULT_VERSION_MAX_AGE_DAYS,
+  DEFAULT_VERSION_MAX_KEEP,
+  DEFAULT_VERSION_MIN_KEEP,
+  DEFAULT_VERSION_OFFLOAD_MIN_BYTES,
   DEFAULT_WORKER_MAX_FILE_BYTES,
   DriveError,
   EMPTY_SHA256,
   HARD_MAX_DIRECT_FILE_BYTES,
+  MAX_FILE_BYTES,
   MAX_MULTIPART_PART_SIZE_BYTES,
   MIN_MULTIPART_PART_SIZE_BYTES,
   canonicalizePathPrefixes,
@@ -132,7 +137,9 @@ export interface DriveMaintenanceOptions {
   dailySubdir?: boolean;
   maxAgeDays?: number;
   minKeepPerPath?: number;
+  maxKeepPerPath?: number;
   maxVersionsBytes?: number;
+  offloadMinBytes?: number;
   gcGraceMs?: number;
   enableBackup?: boolean;
 }
@@ -266,9 +273,9 @@ async function headBlob(
   return { exists: false };
 }
 
-function workerSoftOffloadBytes(env: Env): number {
-  const pressure = parseEnvBytes(env.CLANKER_DRIVE_PRESSURE_BYTES, DEFAULT_PRESSURE_BYTES, 64 * 1024 * 1024);
-  return Math.floor(pressure * 0.87); // ~6.5 GB for 7.5 GB default
+function workerInlineMaxBytes(env: Env): number {
+  if (!env.DRIVE_BUCKET) return MAX_FILE_BYTES;
+  return parseEnvBytes(env.CLANKER_DRIVE_INLINE_MAX_BYTES, DEFAULT_INLINE_MAX_BYTES, 0, MAX_FILE_BYTES);
 }
 
 async function cancelBodyQuietly(request: Request): Promise<void> {
@@ -403,6 +410,7 @@ async function performRestore(
       message: `seq ${seq} is a delete tombstone; pick an earlier non-deleted seq`,
     };
   }
+  let rehydratedContent: string | undefined;
   if (ver.storage === "r2") {
     if (!env.DRIVE_BUCKET || !ver.blob_key) {
       return {
@@ -412,14 +420,45 @@ async function performRestore(
         message: "R2 blob storage (DRIVE_BUCKET) is not configured",
       };
     }
-    const head = await headBlob(env, resolveR2S3Config(env), ver.blob_key);
-    if (!head.exists) {
-      return {
-        ok: false,
-        status: 410,
-        code: "blob_gone",
-        message: `historical blob '${ver.blob_key}' is no longer present in R2`,
-      };
+    const inlineCap = workerInlineMaxBytes(env);
+    const shouldRehydrate = ver.size <= inlineCap && isTextLikeContentType(ver.content_type);
+    if (shouldRehydrate) {
+      const obj = await env.DRIVE_BUCKET.get(ver.blob_key);
+      if (!obj) {
+        const head = await headBlob(env, resolveR2S3Config(env), ver.blob_key);
+        if (!head.exists) {
+          return {
+            ok: false,
+            status: 410,
+            code: "blob_gone",
+            message: `historical blob '${ver.blob_key}' is no longer present in R2`,
+          };
+        }
+      } else if (obj.size !== ver.size) {
+        await obj.body?.cancel().catch(() => {});
+      } else {
+        const bytes = new Uint8Array(await obj.arrayBuffer());
+        if (bytes.byteLength === ver.size) {
+          try {
+            const decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+            if ((await sha256Hex(decoded)) === ver.hash) {
+              rehydratedContent = decoded;
+            }
+          } catch {
+            // Non-UTF-8 bytes despite text-like content type; keep R2-backed.
+          }
+        }
+      }
+    } else {
+      const head = await headBlob(env, resolveR2S3Config(env), ver.blob_key);
+      if (!head.exists) {
+        return {
+          ok: false,
+          status: 410,
+          code: "blob_gone",
+          message: `historical blob '${ver.blob_key}' is no longer present in R2`,
+        };
+      }
     }
   }
   return stub.restoreFile({
@@ -429,6 +468,7 @@ async function performRestore(
     maxFileBytes: principal.maxFileBytes,
     maxStorageBytes: principal.maxStorageBytes,
     storageOffsetBytes: principal.storageOffsetBytes,
+    ...(rehydratedContent !== undefined ? { rehydratedContent } : {}),
   });
 }
 
@@ -913,10 +953,17 @@ export async function runDriveMaintenance(
   const stub = opts?.stub ?? getStub(env);
   const blobPrefix = normalizeBlobPrefix(opts?.blobPrefix, "blobs/");
   const backupPrefix = normalizeBlobPrefix(opts?.backupPrefix, "backups/");
+  const maxAgeDays =
+    opts?.maxAgeDays ?? parseEnvBytes(env.CLANKER_DRIVE_VERSION_MAX_AGE_DAYS, DEFAULT_VERSION_MAX_AGE_DAYS, 0, 36500);
+  const minKeepPerPath =
+    opts?.minKeepPerPath ?? parseEnvBytes(env.CLANKER_DRIVE_VERSION_MIN_KEEP, DEFAULT_VERSION_MIN_KEEP, 1, 100_000);
+  const maxKeepPerPath =
+    opts?.maxKeepPerPath ?? parseEnvBytes(env.CLANKER_DRIVE_VERSION_MAX_KEEP, DEFAULT_VERSION_MAX_KEEP, 0, 100_000);
   const { pruned } = await stub.pruneVersions({
-    maxAgeDays: opts?.maxAgeDays,
-    minKeepPerPath: opts?.minKeepPerPath,
-    maxVersionsBytes: opts?.maxVersionsBytes,
+    maxAgeDays,
+    minKeepPerPath,
+    maxKeepPerPath,
+    ...(opts?.maxVersionsBytes !== undefined ? { maxVersionsBytes: opts.maxVersionsBytes } : {}),
   });
 
   let offloadedVersions = 0;
@@ -948,17 +995,20 @@ export async function runDriveMaintenance(
     if (progressed === 0 || expiredSessions.length < 100) break;
   }
 
-  // 1. Offload old inline file_versions to R2 if DO SQLite is approaching pressure threshold.
+  // 1. Proactively offload non-latest inline file_versions to content-addressed R2 blobs.
   if (env.DRIVE_BUCKET) {
-    const softThreshold = workerSoftOffloadBytes(env);
-    const offload = await stub.listOffloadableVersions({
-      minDbSizeBytes: softThreshold,
-      minBytes: 32 * 1024,
-      limit: 50,
-      maxBytes: 4 * 1024 * 1024,
-    });
-    if (offload.db_size_bytes >= softThreshold && offload.versions.length > 0) {
-      const enc = new TextEncoder();
+    const offloadMinBytes =
+      opts?.offloadMinBytes ??
+      parseEnvBytes(env.CLANKER_DRIVE_VERSION_OFFLOAD_MIN_BYTES, DEFAULT_VERSION_OFFLOAD_MIN_BYTES, 0, MAX_FILE_BYTES);
+    const enc = new TextEncoder();
+    for (let batch = 0; batch < 5; batch++) {
+      const offload = await stub.listOffloadableVersions({
+        minBytes: offloadMinBytes,
+        limit: 100,
+        maxBytes: 8 * 1024 * 1024,
+      });
+      if (offload.versions.length === 0) break;
+      let batchOffloaded = 0;
       for (const v of offload.versions) {
         const blobKey = `${blobPrefix}${v.hash}`;
         const lease = await stub.acquireBlobLease(blobKey);
@@ -973,10 +1023,14 @@ export async function runDriveMaintenance(
           }
           await stub.markVersionOffloaded(v.seq, blobKey);
           offloadedVersions++;
+          batchOffloaded++;
+        } catch {
+          // Leave version inline for retry on next maintenance pass; do not abort GC/backup.
         } finally {
           await stub.releaseBlobLease(blobKey, lease.lease_id).catch(() => {});
         }
       }
+      if (batchOffloaded === 0 || !offload.has_more) break;
     }
 
     // 2. Safe R2 blob GC (runs BEFORE optional BACKUP_BUCKET check).

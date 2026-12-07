@@ -10,6 +10,10 @@ import {
   DEFAULT_MULTIPART_THRESHOLD_BYTES,
   DEFAULT_PRESSURE_BYTES,
   DEFAULT_TEXT_CONTENT_TYPE,
+  DEFAULT_VERSION_MAX_AGE_DAYS,
+  DEFAULT_VERSION_MAX_KEEP,
+  DEFAULT_VERSION_MIN_KEEP,
+  DEFAULT_VERSION_OFFLOAD_MIN_BYTES,
   DEFAULT_WORKER_MAX_FILE_BYTES,
   DriveError,
   HARD_MAX_DIRECT_FILE_BYTES,
@@ -132,7 +136,7 @@ export interface UploadSession {
   expires_at: number;
 }
 
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 const MAX_TOTAL_WS = 64;
 const MAX_WS_PER_TOKEN = 16;
 const IN_FLIGHT_BLOB_TTL_MS = 10 * 60 * 1000; // 10 min
@@ -497,12 +501,6 @@ export class ClankerDriveDO extends DurableObject<Env> {
 
         CREATE INDEX IF NOT EXISTS idx_file_versions_path_seq
           ON file_versions(path, seq DESC);
-
-        CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
-          path,
-          content,
-          tokenize = 'porter unicode61'
-        );
       `);
 
       // Upgrade existing v1/v2 databases in place before creating blob_key indexes.
@@ -515,6 +513,22 @@ export class ClankerDriveDO extends DurableObject<Env> {
           `ALTER TABLE file_versions ADD COLUMN content_type TEXT NOT NULL DEFAULT 'text/plain; charset=utf-8'`,
         );
         this.sql.exec(`ALTER TABLE file_versions ADD COLUMN blob_key TEXT`);
+      }
+
+      // Fresh DB or upgrade < v6: external-content FTS5 backed by `files` (no duplicate text storage).
+      if (existingVersion < 6) {
+        this.sql.exec(`
+          DROP TABLE IF EXISTS files_fts;
+          CREATE VIRTUAL TABLE files_fts USING fts5(
+            path,
+            content,
+            content='files',
+            content_rowid='rowid',
+            tokenize = 'porter unicode61'
+          );
+          INSERT INTO files_fts (rowid, path, content)
+            SELECT rowid, path, content FROM files WHERE deleted = 0;
+        `);
       }
 
       this.sql.exec(`
@@ -622,10 +636,28 @@ export class ClankerDriveDO extends DurableObject<Env> {
     }
   }
 
-  private setFts(path: string, content: string | null): void {
-    this.sql.exec(`DELETE FROM files_fts WHERE path = ?`, path);
-    if (content !== null) {
-      this.sql.exec(`INSERT INTO files_fts (path, content) VALUES (?, ?)`, path, content);
+  /** Remove an existing live file's external-content FTS5 entry BEFORE mutating its `files` row. */
+  private deleteFtsBeforeWrite(path: string): void {
+    const prev = this.sql
+      .exec(`SELECT rowid, path, content, deleted FROM files WHERE path = ?`, path)
+      .toArray()[0] as { rowid: number; path: string; content: string; deleted: number } | undefined;
+    if (prev && prev.deleted === 0) {
+      this.sql.exec(
+        `INSERT INTO files_fts (files_fts, rowid, path, content) VALUES ('delete', ?, ?, ?)`,
+        prev.rowid,
+        prev.path,
+        prev.content,
+      );
+    }
+  }
+
+  /** Index a newly written live file row into external-content FTS5 AFTER writing `files`. */
+  private insertFtsAfterWrite(path: string, content: string): void {
+    const row = this.sql.exec(`SELECT rowid FROM files WHERE path = ?`, path).toArray()[0] as
+      | { rowid: number }
+      | undefined;
+    if (row) {
+      this.sql.exec(`INSERT INTO files_fts (rowid, path, content) VALUES (?, ?, ?)`, row.rowid, path, content);
     }
   }
 
@@ -1079,7 +1111,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
               `SELECT f.path, f.seq, f.size, f.storage, f.content_type, f.updated_at,
                       snippet(files_fts, 1, '[', ']', '…', 24) AS snippet
                FROM files_fts
-               JOIN files f ON f.path = files_fts.path
+               JOIN files f ON f.rowid = files_fts.rowid
                WHERE ${ftsClauses.join(" AND ")}
                ORDER BY bm25(files_fts, 3.0, 1.0)
                LIMIT ?`,
@@ -1439,6 +1471,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
         }
 
         const seq = this.nextSeq();
+        this.deleteFtsBeforeWrite(path);
         this.sql.exec(
           `INSERT OR REPLACE INTO files (path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by)
            VALUES (?, ?, ?, ?, ?, ?, 0, 'inline', ?, NULL, ?, ?)`,
@@ -1464,7 +1497,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
           now,
           opts.actor,
         );
-        this.setFts(path, content);
+        this.insertFtsAfterWrite(path, content);
 
         notify = {
           type: "change",
@@ -1771,6 +1804,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
         );
 
         const seq = this.nextSeq();
+        this.deleteFtsBeforeWrite(path);
         this.sql.exec(
           `INSERT OR REPLACE INTO files (path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by)
            VALUES (?, ?, '', ?, ?, ?, 0, 'r2', ?, ?, ?, ?)`,
@@ -1796,7 +1830,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
           now,
           opts.actor,
         );
-        this.setFts(path, "");
+        this.insertFtsAfterWrite(path, "");
         if (opts.deleteUploadId) {
           this.sql.exec(`DELETE FROM upload_sessions WHERE upload_id = ?`, opts.deleteUploadId);
         }
@@ -1958,6 +1992,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
         }
 
         const seq = this.nextSeq();
+        this.deleteFtsBeforeWrite(path);
         this.sql.exec(
           `INSERT OR REPLACE INTO files (path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by)
            VALUES (?, ?, '', '', 0, ?, 1, 'inline', ?, NULL, ?, ?)`,
@@ -1977,7 +2012,6 @@ export class ClankerDriveDO extends DurableObject<Env> {
           now,
           opts.actor,
         );
-        this.setFts(path, null);
 
         notify = {
           type: "change",
@@ -2060,6 +2094,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
 
         // 1. Tombstone source path (seq1).
         const seq1 = this.nextSeq();
+        this.deleteFtsBeforeWrite(src.path);
         this.sql.exec(
           `INSERT OR REPLACE INTO files (path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by)
            VALUES (?, ?, '', '', 0, ?, 1, 'inline', ?, NULL, ?, ?)`,
@@ -2079,12 +2114,12 @@ export class ClankerDriveDO extends DurableObject<Env> {
           now,
           opts.actor,
         );
-        this.setFts(src.path, null);
 
         // 2. Write destination path (seq2), preserving storage/content_type/blob_key (0 R2 ops).
         const storage = normStorage(existing.storage);
         const contentType = existing.content_type || DEFAULT_TEXT_CONTENT_TYPE;
         const seq2 = this.nextSeq();
+        this.deleteFtsBeforeWrite(dst.path);
         this.sql.exec(
           `INSERT OR REPLACE INTO files (path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by)
            VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
@@ -2114,7 +2149,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
           now,
           opts.actor,
         );
-        this.setFts(dst.path, storage === "inline" ? existing.content : "");
+        this.insertFtsAfterWrite(dst.path, storage === "inline" ? existing.content : "");
 
         notifications.push(
           {
@@ -2171,6 +2206,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
     maxFileBytes?: number;
     maxStorageBytes?: number;
     storageOffsetBytes?: number;
+    rehydratedContent?: string;
   }): Promise<DoResult<FileRecord>> {
     const now = new Date().toISOString();
     let notify: ChangeNotify | null = null;
@@ -2224,11 +2260,17 @@ export class ClankerDriveDO extends DurableObject<Env> {
         const existingLiveSize = liveLower && liveLower.path === path ? liveLower.size : 0;
         this.assertStorageQuota(ver.size, existingLiveSize, opts.maxStorageBytes, undefined, opts.storageOffsetBytes);
 
-        const storage = normStorage(ver.storage);
+        const canRehydrateInline =
+          opts.rehydratedContent !== undefined &&
+          ver.size <= this.inlineMaxBytes() &&
+          this.sql.databaseSize < this.pressureBytes();
+        const storage: StorageKind = canRehydrateInline ? "inline" : normStorage(ver.storage);
         const contentType = ver.content_type || DEFAULT_TEXT_CONTENT_TYPE;
-        const content = storage === "r2" ? "" : ver.content;
+        const content = storage === "r2" ? "" : canRehydrateInline ? opts.rehydratedContent! : ver.content;
+        const blobKey = storage === "r2" ? ver.blob_key : null;
         const newSeq = this.nextSeq();
 
+        this.deleteFtsBeforeWrite(path);
         this.sql.exec(
           `INSERT OR REPLACE INTO files (path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by)
            VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
@@ -2240,7 +2282,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
           newSeq,
           storage,
           contentType,
-          ver.blob_key,
+          blobKey,
           now,
           opts.actor,
         );
@@ -2254,11 +2296,11 @@ export class ClankerDriveDO extends DurableObject<Env> {
           ver.size,
           storage,
           contentType,
-          ver.blob_key,
+          blobKey,
           now,
           opts.actor,
         );
-        this.setFts(path, storage === "inline" ? content : "");
+        this.insertFtsAfterWrite(path, storage === "inline" ? content : "");
 
         notify = {
           type: "change",
@@ -2279,7 +2321,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
           deleted: false,
           storage,
           content_type: contentType,
-          ...(ver.blob_key ? { blob_key: ver.blob_key } : {}),
+          ...(blobKey ? { blob_key: blobKey } : {}),
           updated_at: now,
           updated_by: opts.actor,
         };
@@ -2562,7 +2604,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
     }
   }
 
-  /** List old inline file_versions (> minBytes, non-latest) eligible for R2 offload under DO pressure. */
+  /** List non-latest inline file_versions (>= minBytes) eligible for R2 offload. */
   async listOffloadableVersions(opts?: {
     minDbSizeBytes?: number;
     minBytes?: number;
@@ -2570,13 +2612,14 @@ export class ClankerDriveDO extends DurableObject<Env> {
     maxBytes?: number;
   }): Promise<{
     db_size_bytes: number;
+    has_more: boolean;
     versions: { seq: number; path: string; content: string; hash: string; size: number; content_type: string }[];
   }> {
     const dbSize = this.sql.databaseSize;
     if (opts?.minDbSizeBytes !== undefined && dbSize < opts.minDbSizeBytes) {
-      return { db_size_bytes: dbSize, versions: [] };
+      return { db_size_bytes: dbSize, has_more: false, versions: [] };
     }
-    const minBytes = opts?.minBytes ?? 32 * 1024;
+    const minBytes = opts?.minBytes ?? DEFAULT_VERSION_OFFLOAD_MIN_BYTES;
     const limit = Math.min(100, Math.max(1, opts?.limit ?? 50));
     const maxBytes = opts?.maxBytes ?? 4 * 1024 * 1024;
     const cursor = this.sql.exec(
@@ -2587,10 +2630,11 @@ export class ClankerDriveDO extends DurableObject<Env> {
        ORDER BY fv.seq ASC
        LIMIT ?`,
       minBytes,
-      limit,
+      limit + 1,
     );
     const versions: { seq: number; path: string; content: string; hash: string; size: number; content_type: string }[] = [];
     let totalBytes = 0;
+    let hasMore = false;
     for (const raw of cursor) {
       const row = raw as unknown as {
         seq: number;
@@ -2600,13 +2644,14 @@ export class ClankerDriveDO extends DurableObject<Env> {
         size: number;
         content_type: string;
       };
-      if (versions.length > 0 && totalBytes + row.size > maxBytes) {
+      if (versions.length >= limit || (versions.length > 0 && totalBytes + row.size > maxBytes)) {
+        hasMore = true;
         break;
       }
       versions.push(row);
       totalBytes += row.size;
     }
-    return { db_size_bytes: dbSize, versions };
+    return { db_size_bytes: dbSize, has_more: hasMore, versions };
   }
 
   /** Update an offloaded file_versions row to point to its R2 blob and drop inline content. */
@@ -2621,17 +2666,26 @@ export class ClankerDriveDO extends DurableObject<Env> {
   }
 
   /**
-   * Prune file_versions older than maxAgeDays while keeping at least minKeepPerPath per path.
+   * Prune file_versions older than maxAgeDays (keeping at least minKeepPerPath per path),
+   * and enforce an optional hard cap (maxKeepPerPath, 0 disables). Always retains rn = 1 (latest).
    * When maxVersionsBytes is specified and total version bytes still exceed the budget,
    * prunes oldest versions globally (relaxing minKeepPerPath down to 1) until under budget.
    */
   async pruneVersions(opts?: {
     maxAgeDays?: number;
     minKeepPerPath?: number;
+    maxKeepPerPath?: number;
     maxVersionsBytes?: number;
   }): Promise<{ pruned: number }> {
-    const maxAgeDays = opts?.maxAgeDays ?? 30;
-    const minKeepPerPath = opts?.minKeepPerPath ?? 50;
+    const rawMaxAge = opts?.maxAgeDays ?? DEFAULT_VERSION_MAX_AGE_DAYS;
+    const rawMinKeep = opts?.minKeepPerPath ?? DEFAULT_VERSION_MIN_KEEP;
+    const rawMaxKeep = opts?.maxKeepPerPath ?? DEFAULT_VERSION_MAX_KEEP;
+    const maxAgeDays = Number.isFinite(rawMaxAge) ? Math.max(0, Math.floor(rawMaxAge)) : DEFAULT_VERSION_MAX_AGE_DAYS;
+    const minKeepPerPath = Number.isFinite(rawMinKeep)
+      ? Math.max(1, Math.floor(rawMinKeep))
+      : DEFAULT_VERSION_MIN_KEEP;
+    const normalizedMaxKeep = Number.isFinite(rawMaxKeep) ? Math.max(0, Math.floor(rawMaxKeep)) : DEFAULT_VERSION_MAX_KEEP;
+    const effectiveMaxKeep = normalizedMaxKeep > 0 ? Math.max(minKeepPerPath, normalizedMaxKeep) : 0;
     const maxVersionsBytes = opts?.maxVersionsBytes;
     const cutoff = new Date(Date.now() - maxAgeDays * 86_400_000).toISOString();
 
@@ -2647,10 +2701,13 @@ export class ClankerDriveDO extends DurableObject<Env> {
                     ROW_NUMBER() OVER (PARTITION BY path ORDER BY seq DESC) AS rn
              FROM file_versions
            )
-           WHERE rn > ? AND updated_at < ?
+           WHERE rn > 1
+             AND ((rn > ? AND updated_at < ?) OR (? > 0 AND rn > ?))
          )`,
         minKeepPerPath,
         cutoff,
+        effectiveMaxKeep,
+        effectiveMaxKeep,
       );
 
       if (maxVersionsBytes !== undefined && Number.isSafeInteger(maxVersionsBytes) && maxVersionsBytes >= 0) {

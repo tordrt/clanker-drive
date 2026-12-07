@@ -10,6 +10,10 @@ export interface Env {
   CLANKER_DRIVE_INLINE_MAX_BYTES?: string;
   CLANKER_DRIVE_MAX_FILE_BYTES?: string;
   CLANKER_DRIVE_PRESSURE_BYTES?: string;
+  CLANKER_DRIVE_VERSION_MAX_AGE_DAYS?: string;
+  CLANKER_DRIVE_VERSION_MIN_KEEP?: string;
+  CLANKER_DRIVE_VERSION_MAX_KEEP?: string;
+  CLANKER_DRIVE_VERSION_OFFLOAD_MIN_BYTES?: string;
   CLANKER_DRIVE_ALLOW_SHORT_GC_GRACE?: string;
   // Optional R2 S3 API credentials for direct presigned/multipart transfers (> 95 MiB, up to 50 GiB+):
   CLANKER_DRIVE_R2_ACCOUNT_ID?: string;

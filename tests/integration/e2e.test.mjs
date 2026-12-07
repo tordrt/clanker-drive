@@ -749,7 +749,14 @@ test("full Worker + SQLite DO + Go CLI + 2-daemon live sync E2E", async (t) => {
   const remaining = JSON.parse(runDrive(["conflicts", "--all", "--json"], envB));
   assert.equal(remaining.count, 0);
 
-  // 5e. Nightly maintenance & safe R2 GC endpoint.
+  // 5e. Nightly maintenance, proactive R2 version offload, inline rehydration on restore (including UTF-8 BOM), and safe R2 GC.
+  const offloadV1 = "\uFEFF# Offload Test v1\nUniqueOffloadAlphaToken\n" + "padding line for offload threshold\n".repeat(40);
+  const offloadV2 = "# Offload Test v2\nUniqueOffloadBetaToken\n" + "updated padding line for v2\n".repeat(40);
+  const offPut1 = JSON.parse(runDrive(["write", "notes/offload-test.md", "--json"], cliEnv, offloadV1));
+  assert.equal(offPut1.storage, "inline");
+  const offPut2 = JSON.parse(runDrive(["write", "notes/offload-test.md", "--json"], cliEnv, offloadV2));
+  assert.equal(offPut2.storage, "inline");
+
   const backupResp = await (
     await fetch(`${baseUrl}/v1/backup?gc_grace_ms=0`, {
       method: "POST",
@@ -757,8 +764,34 @@ test("full Worker + SQLite DO + Go CLI + 2-daemon live sync E2E", async (t) => {
     })
   ).json();
   assert.equal(backupResp.backed_up, true);
+  assert.ok(backupResp.offloaded_versions >= 1, "maintenance should proactively offload non-latest inline versions >= 1 KiB to R2");
   assert.ok(backupResp.gc_blobs_scanned >= 1, "R2 GC should scan blobs/");
   assert.equal(backupResp.gc_blobs_deleted, 0, "live and versioned blobs must NOT be deleted by GC");
+
+  const offHist = JSON.parse(runDrive(["history", "notes/offload-test.md", "--json"], cliEnv));
+  const v1Entry = offHist.versions.find((v) => v.seq === offPut1.seq);
+  const v2Entry = offHist.versions.find((v) => v.seq === offPut2.seq);
+  assert.equal(v1Entry.storage, "r2", "older inline version should be offloaded to R2");
+  assert.equal(v2Entry.storage, "inline", "latest version should remain inline");
+
+  // Restoring an offloaded text version should transparently rehydrate it back to inline (FTS5 + patchable).
+  const restoredOffload = JSON.parse(
+    runDrive(["restore", "notes/offload-test.md", "--seq", String(offPut1.seq), "--json"], cliEnv),
+  );
+  assert.equal(restoredOffload.storage, "inline", "restored text version should rehydrate to inline");
+  const offSearch = JSON.parse(runDrive(["search", "UniqueOffloadAlphaToken", "--json"], cliEnv));
+  assert.equal(offSearch.mode, "fts");
+  assert.equal(offSearch.hits.length, 1);
+  assert.equal(offSearch.hits[0].path, "notes/offload-test.md");
+  runDrive(
+    ["patch", "notes/offload-test.md", "--old", "UniqueOffloadAlphaToken", "--new", "UniqueOffloadGammaToken"],
+    cliEnv,
+  );
+  const offSearchAfterPatch = JSON.parse(runDrive(["search", "UniqueOffloadGammaToken", "--json"], cliEnv));
+  assert.equal(offSearchAfterPatch.mode, "fts");
+  assert.equal(offSearchAfterPatch.hits.length, 1);
+  const offSearchOldGone = JSON.parse(runDrive(["search", "UniqueOffloadAlphaToken", "--json"], cliEnv));
+  assert.equal(offSearchOldGone.hits.length, 0, "old FTS5 tokens must be removed after patch");
 
   // Keep daemonA referenced so linter/GC stays happy.
   assert.ok(daemonA.pid > 0);

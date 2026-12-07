@@ -328,6 +328,91 @@ test("runDriveMaintenance forwards maxVersionsBytes to pruneVersions", async () 
   assert.deepEqual(seenPruneOpts, {
     maxAgeDays: 14,
     minKeepPerPath: 10,
+    maxKeepPerPath: 200,
     maxVersionsBytes: 1_000_000,
   });
+});
+
+test("runDriveMaintenance proactively offloads inline versions and forwards retention env vars", async () => {
+  const prunedCalls = [];
+  const offloadCalls = [];
+  const offloadedSeqs = [];
+  const r2Store = new Map();
+  const hash1 = "b".repeat(64);
+  const hash2 = "c".repeat(64);
+  const hashFail = "d".repeat(64);
+  const body = "x".repeat(2048);
+  const batches = [
+    {
+      db_size_bytes: 128_000,
+      has_more: true,
+      versions: [
+        { seq: 1, path: "notes/big.md", content: body, hash: hash1, size: body.length, content_type: "text/markdown; charset=utf-8" },
+        { seq: 2, path: "notes/flaky.md", content: body, hash: hashFail, size: body.length, content_type: "text/markdown; charset=utf-8" },
+      ],
+    },
+    {
+      db_size_bytes: 128_000,
+      has_more: false,
+      versions: [
+        { seq: 3, path: "notes/big2.md", content: body, hash: hash2, size: body.length, content_type: "text/markdown; charset=utf-8" },
+      ],
+    },
+  ];
+  let gcListed = false;
+
+  const stub = {
+    pruneVersions: async (opts) => {
+      prunedCalls.push(opts);
+      return { pruned: 3 };
+    },
+    listExpiredUploadSessions: async () => [],
+    listOffloadableVersions: async (opts) => {
+      offloadCalls.push(opts);
+      return batches.shift() ?? { db_size_bytes: 128_000, has_more: false, versions: [] };
+    },
+    acquireBlobLease: async () => ({ ok: true, lease_id: "lease-1" }),
+    releaseBlobLease: async () => {},
+    markVersionOffloaded: async (seq, blobKey) => {
+      offloadedSeqs.push({ seq, blobKey });
+    },
+    health: async () => ({
+      ok: true,
+      data: { total_bytes: 2048, versions_bytes: 2048, db_size_bytes: 128_000, live_files: 1, latest_seq: 4 },
+    }),
+  };
+
+  const env = {
+    CLANKER_DRIVE_VERSION_MAX_AGE_DAYS: "14",
+    CLANKER_DRIVE_VERSION_MIN_KEEP: "10",
+    CLANKER_DRIVE_VERSION_MAX_KEEP: "40",
+    CLANKER_DRIVE_VERSION_OFFLOAD_MIN_BYTES: "512",
+    DRIVE_BUCKET: {
+      head: async (k) => (r2Store.has(k) ? { size: r2Store.get(k).byteLength } : null),
+      put: async (k, v) => {
+        if (k === `blobs/${hashFail}`) throw new Error("transient R2 error");
+        r2Store.set(k, v);
+      },
+      list: async () => {
+        gcListed = true;
+        return { objects: [], truncated: false };
+      },
+      delete: async () => {},
+    },
+  };
+
+  const res = await runDriveMaintenance(env, { stub, enableBackup: false });
+  assert.equal(res.pruned_versions, 3);
+  assert.equal(res.offloaded_versions, 2);
+  assert.equal(offloadCalls.length, 2, "must continue to batch 2 when has_more is true even with < 100 versions");
+  assert.equal(gcListed, true, "transient offload failure must not abort R2 GC");
+  assert.deepEqual(prunedCalls, [{ maxAgeDays: 14, minKeepPerPath: 10, maxKeepPerPath: 40 }]);
+  assert.equal(offloadCalls[0].minBytes, 512);
+  assert.equal(offloadCalls[0].minDbSizeBytes, undefined);
+  assert.deepEqual(offloadedSeqs, [
+    { seq: 1, blobKey: `blobs/${hash1}` },
+    { seq: 3, blobKey: `blobs/${hash2}` },
+  ]);
+  assert.ok(r2Store.has(`blobs/${hash1}`));
+  assert.ok(r2Store.has(`blobs/${hash2}`));
 });

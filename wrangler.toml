@@ -26,6 +26,11 @@ CLANKER_DRIVE_LOCATION_HINT = ""
 CLANKER_DRIVE_INLINE_MAX_BYTES = ""
 CLANKER_DRIVE_MAX_FILE_BYTES = ""
 CLANKER_DRIVE_PRESSURE_BYTES = ""
+# Optional version retention & R2 offload overrides (empty = defaults: 30 days, min 50 / max 200 per path, offload >= 1 KiB to R2):
+CLANKER_DRIVE_VERSION_MAX_AGE_DAYS = ""
+CLANKER_DRIVE_VERSION_MIN_KEEP = ""
+CLANKER_DRIVE_VERSION_MAX_KEEP = ""
+CLANKER_DRIVE_VERSION_OFFLOAD_MIN_BYTES = ""
 # Optional direct-to-R2 presigned/multipart transfer config (enables files > 95 MiB up to 50 GiB+):
 # Set R2 S3 API token secrets via `wrangler secret put CLANKER_DRIVE_R2_ACCESS_KEY_ID` and
 # `wrangler secret put CLANKER_DRIVE_R2_SECRET_ACCESS_KEY`, and set account/bucket below.
