@@ -244,3 +244,98 @@ export function buildFtsQuery(q: string, op: "AND" | "OR" = "AND"): string | nul
   if (terms.length === 0) return null;
   return terms.map((t) => `"${t}"`).join(op === "AND" ? " " : " OR ");
 }
+
+/**
+ * Validate and normalize an R2 blob/backup prefix (default "blobs/").
+ * Must end with "/", have no leading "/", no traversal segments, and no control characters.
+ */
+export function normalizeBlobPrefix(input?: string | null, defaultPrefix = "blobs/"): string {
+  if (input === undefined || input === null || input === "") return defaultPrefix;
+  if (typeof input !== "string") {
+    throw new DriveError(400, "invalid_prefix", "blob prefix must be a string");
+  }
+  const normalized = input.replace(/\\/g, "/").normalize("NFC");
+  if (normalized.startsWith("/") || !normalized.endsWith("/")) {
+    throw new DriveError(400, "invalid_prefix", "blob prefix must not start with '/' and must end with '/'");
+  }
+  for (let i = 0; i < normalized.length; i++) {
+    const code = normalized.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      throw new DriveError(400, "invalid_prefix", "blob prefix contains control characters");
+    }
+  }
+  const rawParts = normalized.slice(0, -1).split("/");
+  if (rawParts.length === 0) {
+    throw new DriveError(400, "invalid_prefix", "blob prefix must not be empty");
+  }
+  for (const seg of rawParts) {
+    if (seg === "" || seg === "." || seg === "..") {
+      throw new DriveError(400, "invalid_prefix", "blob prefix must not contain empty or traversal segments");
+    }
+  }
+  return `${rawParts.join("/")}/`;
+}
+
+export const MAX_PATH_PREFIXES = 32;
+
+/**
+ * Canonicalize optional token path prefixes for directory-scoped access control.
+ * Returns undefined when input is undefined/null (meaning full drive access).
+ * Each returned prefix is NFC-normalized, lowercased, has no leading "/", and ends with "/".
+ */
+export function canonicalizePathPrefixes(input?: readonly string[] | null): string[] | undefined {
+  if (input === undefined || input === null) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of input) {
+    if (typeof raw !== "string") {
+      throw new DriveError(400, "invalid_prefix", "path prefix must be a string");
+    }
+    const cleaned = raw.replace(/\\/g, "/").normalize("NFC").replace(/^\/+/, "").replace(/\/+$/, "");
+    if (!cleaned) continue;
+    for (let i = 0; i < cleaned.length; i++) {
+      const code = cleaned.charCodeAt(i);
+      if (code < 0x20 || code === 0x7f) {
+        throw new DriveError(400, "invalid_prefix", "path prefix contains control characters");
+      }
+    }
+    const parts = cleaned.split("/");
+    for (const seg of parts) {
+      if (seg === "" || seg === "." || seg === "..") {
+        throw new DriveError(400, "invalid_prefix", `invalid path prefix segment '${seg}'`);
+      }
+    }
+    const canonical = `${parts.join("/").toLowerCase()}/`;
+    if (!seen.has(canonical)) {
+      if (out.length >= MAX_PATH_PREFIXES) {
+        throw new DriveError(400, "invalid_prefix", `too many path prefixes (max ${MAX_PATH_PREFIXES})`);
+      }
+      seen.add(canonical);
+      out.push(canonical);
+    }
+  }
+  return out;
+}
+
+/**
+ * Return true if pathLower is permitted by pathPrefixes.
+ * When pathPrefixes is undefined, all paths are allowed.
+ * When pathPrefixes is an empty array, no paths are allowed.
+ */
+export function isPathAllowedByPrefixes(pathLower: string, pathPrefixes?: readonly string[]): boolean {
+  if (pathPrefixes === undefined) return true;
+  if (pathPrefixes.length === 0) return false;
+  for (const p of pathPrefixes) {
+    if (pathLower.startsWith(p)) return true;
+  }
+  return false;
+}
+
+/**
+ * Compute the exclusive lexicographical upper bound for a non-empty prefix
+ * so SQLite range predicates `col >= prefix AND col < nextPrefixBound(prefix)` can use B-tree indexes.
+ */
+export function nextPrefixBound(prefix: string): string {
+  const last = prefix.charCodeAt(prefix.length - 1);
+  return prefix.slice(0, -1) + String.fromCharCode(last + 1);
+}

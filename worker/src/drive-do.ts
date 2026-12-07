@@ -18,7 +18,11 @@ import {
   MAX_QUERY_CHARS,
   MIN_MULTIPART_PART_SIZE_BYTES,
   buildFtsQuery,
+  canonicalizePathPrefixes,
+  isPathAllowedByPrefixes,
   isValidSha256Hex,
+  nextPrefixBound,
+  normalizeBlobPrefix,
   normalizePath,
   normalizePrefix,
   parentPrefixes,
@@ -88,6 +92,9 @@ interface WsAttachment {
   scope: "ro" | "rw";
   tokenHash: string;
   clientId: string;
+  authMode?: "env" | "custom";
+  expiresAtMs?: number;
+  pathPrefixes?: string[];
 }
 
 interface RawFileRow {
@@ -119,11 +126,12 @@ export interface UploadSession {
   base_seq?: number | null;
   force: boolean;
   actor: string;
+  owner_token_hash?: string | null;
   created_at: number;
   expires_at: number;
 }
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 const MAX_TOTAL_WS = 64;
 const MAX_WS_PER_TOKEN = 16;
 const IN_FLIGHT_BLOB_TTL_MS = 10 * 60 * 1000; // 10 min
@@ -306,6 +314,67 @@ export class ClankerDriveDO extends DurableObject<Env> {
     this.removeInFlightLease(blobKey, leaseId);
   }
 
+  private effectiveMaxFileBytes(cap?: number): number {
+    const envMax = this.maxFileBytes();
+    if (cap !== undefined && Number.isSafeInteger(cap) && cap > 0) {
+      return Math.min(envMax, cap);
+    }
+    return envMax;
+  }
+
+  private effectiveWorkerMaxFileBytes(cap?: number): number {
+    const envMax = this.workerMaxFileBytes();
+    if (cap !== undefined && Number.isSafeInteger(cap) && cap > 0) {
+      return Math.min(envMax, cap);
+    }
+    return envMax;
+  }
+
+  private assertStorageQuota(
+    newSize: number,
+    existingLiveSize: number,
+    maxStorageBytes?: number,
+    excludeUploadId?: string,
+  ): void {
+    if (maxStorageBytes === undefined || !Number.isSafeInteger(maxStorageBytes) || maxStorageBytes < 0) return;
+    const delta = newSize - existingLiveSize;
+    if (delta <= 0) return;
+    const nowMs = Date.now();
+    const liveRow = this.sql
+      .exec(`SELECT COALESCE(SUM(size), 0) AS total FROM files WHERE deleted = 0`)
+      .toArray()[0] as { total?: number } | undefined;
+    const pendingRow = excludeUploadId
+      ? (this.sql
+          .exec(
+            `SELECT COALESCE(SUM(size), 0) AS total FROM upload_sessions WHERE expires_at > ? AND upload_id != ?`,
+            nowMs,
+            excludeUploadId,
+          )
+          .toArray()[0] as { total?: number } | undefined)
+      : (this.sql
+          .exec(`SELECT COALESCE(SUM(size), 0) AS total FROM upload_sessions WHERE expires_at > ?`, nowMs)
+          .toArray()[0] as { total?: number } | undefined);
+    const currentTotal = Number(liveRow?.total ?? 0) + Number(pendingRow?.total ?? 0);
+    if (currentTotal + delta > maxStorageBytes) {
+      throw new DriveError(
+        402,
+        "quota_exceeded",
+        `drive storage quota exceeded (${currentTotal + delta} > ${maxStorageBytes} bytes)`,
+        { used_bytes: currentTotal, requested_delta: delta, max_storage_bytes: maxStorageBytes },
+      );
+    }
+  }
+
+  private buildPrefixRangeSql(col: string, prefixes: readonly string[]): { clause: string; params: string[] } {
+    const parts: string[] = [];
+    const params: string[] = [];
+    for (const p of prefixes) {
+      parts.push(`(${col} >= ? AND ${col} < ?)`);
+      params.push(p, nextPrefixBound(p));
+    }
+    return { clause: `(${parts.join(" OR ")})`, params };
+  }
+
   private isBlobReferenced(blobKey: string): boolean {
     const row = this.sql
       .exec(
@@ -318,6 +387,30 @@ export class ClankerDriveDO extends DurableObject<Env> {
       )
       .toArray()[0];
     return Boolean(row);
+  }
+
+  private isBlobAccessibleSync(blobKey: string, pathPrefixes?: readonly string[]): boolean {
+    if (pathPrefixes === undefined) return this.isBlobReferenced(blobKey);
+    if (pathPrefixes.length === 0) return false;
+    const fileRows = this.sql
+      .exec(`SELECT path_lower FROM files WHERE blob_key = ?`, blobKey)
+      .toArray() as { path_lower: string }[];
+    for (const r of fileRows) {
+      if (isPathAllowedByPrefixes(r.path_lower, pathPrefixes)) return true;
+    }
+    const verRows = this.sql
+      .exec(`SELECT path FROM file_versions WHERE blob_key = ?`, blobKey)
+      .toArray() as { path: string }[];
+    for (const r of verRows) {
+      if (isPathAllowedByPrefixes(r.path.toLowerCase(), pathPrefixes)) return true;
+    }
+    return false;
+  }
+
+  /** Check whether a blob key is referenced by at least one file/version accessible under pathPrefixes. */
+  async isBlobAccessible(blobKey: string, pathPrefixes?: string[]): Promise<boolean> {
+    const canonical = canonicalizePathPrefixes(pathPrefixes);
+    return this.isBlobAccessibleSync(blobKey, canonical);
   }
 
   private hasActiveUploadSession(blobKey: string, nowMs: number): boolean {
@@ -425,10 +518,11 @@ export class ClankerDriveDO extends DurableObject<Env> {
           part_size    INTEGER,
           total_parts  INTEGER,
           base_seq     INTEGER,
-          force        INTEGER NOT NULL DEFAULT 0,
-          actor        TEXT NOT NULL,
-          created_at   INTEGER NOT NULL,
-          expires_at   INTEGER NOT NULL
+          force            INTEGER NOT NULL DEFAULT 0,
+          actor            TEXT NOT NULL,
+          owner_token_hash TEXT,
+          created_at       INTEGER NOT NULL,
+          expires_at       INTEGER NOT NULL
         );
 
         CREATE INDEX IF NOT EXISTS idx_files_blob_key
@@ -443,6 +537,11 @@ export class ClankerDriveDO extends DurableObject<Env> {
         CREATE INDEX IF NOT EXISTS idx_upload_sessions_expires
           ON upload_sessions(expires_at);
       `);
+
+      // Upgrade v4 databases in place to add owner_token_hash to upload_sessions.
+      if (hasMeta && existingVersion === 4) {
+        this.sql.exec(`ALTER TABLE upload_sessions ADD COLUMN owner_token_hash TEXT`);
+      }
 
       this.sql.exec(`INSERT OR IGNORE INTO meta (key, value) VALUES ('seq', '0')`);
       this.sql.exec(
@@ -545,6 +644,34 @@ export class ClankerDriveDO extends DurableObject<Env> {
       if (!label || (scope !== "ro" && scope !== "rw") || !tokenHash) {
         return new Response("Unauthorized", { status: 401 });
       }
+      const authModeHeader = request.headers.get("X-CD-Auth-Mode");
+      const authMode: "env" | "custom" = authModeHeader === "custom" ? "custom" : "env";
+      const expiresAtRaw = request.headers.get("X-CD-Expires-At");
+      let expiresAtMs: number | undefined;
+      if (expiresAtRaw) {
+        const parsed = Number(expiresAtRaw);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          expiresAtMs = parsed;
+        }
+      }
+      if (authMode === "custom") {
+        // Bound hibernated WS lifetime in custom-auth mode so any missed push-revocation
+        // RPC is capped at 1 hour before the client transparently re-authenticates.
+        const maxCustomWsExpiry = Date.now() + 60 * 60 * 1000;
+        expiresAtMs = expiresAtMs !== undefined ? Math.min(expiresAtMs, maxCustomWsExpiry) : maxCustomWsExpiry;
+      }
+      const prefixesRaw = request.headers.get("X-CD-Path-Prefixes");
+      let pathPrefixes: string[] | undefined;
+      if (prefixesRaw) {
+        try {
+          const parsed = JSON.parse(prefixesRaw);
+          if (Array.isArray(parsed)) {
+            pathPrefixes = canonicalizePathPrefixes(parsed);
+          }
+        } catch {
+          return new Response("Invalid path prefixes", { status: 400 });
+        }
+      }
       const existingSockets = this.ctx.getWebSockets();
       if (existingSockets.length >= MAX_TOTAL_WS) {
         return new Response("Too many WebSocket connections", { status: 429 });
@@ -565,6 +692,9 @@ export class ClankerDriveDO extends DurableObject<Env> {
         scope,
         tokenHash,
         clientId: crypto.randomUUID(),
+        authMode,
+        ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+        ...(pathPrefixes !== undefined ? { pathPrefixes } : {}),
       };
       server.serializeAttachment(attachment);
       return new Response(null, { status: 101, webSocket: client });
@@ -574,10 +704,28 @@ export class ClankerDriveDO extends DurableObject<Env> {
 
   override async webSocketMessage(ws: WebSocket, _message: string | ArrayBuffer): Promise<void> {
     const att = ws.deserializeAttachment() as WsAttachment | null;
-    const valid = await validTokenHashes(this.env.CLANKER_DRIVE_TOKENS);
-    if (!att || !valid.has(att.tokenHash)) {
+    if (!att) {
       try {
         ws.close(4001, "token_revoked");
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if ((att.authMode ?? "env") === "env") {
+      const valid = await validTokenHashes(this.env.CLANKER_DRIVE_TOKENS);
+      if (!valid.has(att.tokenHash)) {
+        try {
+          ws.close(4001, "token_revoked");
+        } catch {
+          // ignore
+        }
+        return;
+      }
+    }
+    if (att.expiresAtMs !== undefined && Date.now() >= att.expiresAtMs) {
+      try {
+        ws.close(4001, "token_expired");
       } catch {
         // ignore
       }
@@ -609,17 +757,58 @@ export class ClankerDriveDO extends DurableObject<Env> {
     }
   }
 
+  /** Immediately close all hibernated WebSockets authenticated with tokenHash. */
+  async revokeToken(tokenHash: string): Promise<{ closed: number }> {
+    let closed = 0;
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = ws.deserializeAttachment() as WsAttachment | null;
+      if (att && att.tokenHash === tokenHash) {
+        try {
+          ws.close(4001, "token_revoked");
+        } catch {
+          // ignore
+        }
+        closed++;
+      }
+    }
+    return { closed };
+  }
+
+  /** Immediately close all hibernated WebSockets on this drive. */
+  async revokeAllTokens(): Promise<{ closed: number }> {
+    let closed = 0;
+    for (const ws of this.ctx.getWebSockets()) {
+      try {
+        ws.close(4001, "token_revoked");
+      } catch {
+        // ignore
+      }
+      closed++;
+    }
+    return { closed };
+  }
+
+  /** Close all WebSockets and permanently delete all DO SQLite storage for this drive. */
+  async purgeDrive(): Promise<void> {
+    await this.revokeAllTokens();
+    this.inFlightBlobs.clear();
+    this.gcDeletingBlobs.clear();
+    await this.ctx.storage.deleteAll();
+    this.migrate();
+  }
+
   private async broadcastChanges(events: ChangeNotify[]): Promise<void> {
     if (events.length === 0) return;
     const sockets = this.ctx.getWebSockets();
     if (sockets.length === 0) return;
 
-    const valid = await validTokenHashes(this.env.CLANKER_DRIVE_TOKENS);
-    const payloads = events.map((e) => JSON.stringify(e));
+    let envValid: Set<string> | null = null;
+    const nowMs = Date.now();
+    const prepared = events.map((e) => ({ pathLower: e.path.toLowerCase(), payload: JSON.stringify(e) }));
 
     for (const ws of sockets) {
       const att = ws.deserializeAttachment() as WsAttachment | null;
-      if (!att || !valid.has(att.tokenHash)) {
+      if (!att) {
         try {
           ws.close(4001, "token_revoked");
         } catch {
@@ -627,9 +816,31 @@ export class ClankerDriveDO extends DurableObject<Env> {
         }
         continue;
       }
-      for (const payload of payloads) {
+      if ((att.authMode ?? "env") === "env") {
+        if (envValid === null) {
+          envValid = await validTokenHashes(this.env.CLANKER_DRIVE_TOKENS);
+        }
+        if (!envValid.has(att.tokenHash)) {
+          try {
+            ws.close(4001, "token_revoked");
+          } catch {
+            // ignore
+          }
+          continue;
+        }
+      }
+      if (att.expiresAtMs !== undefined && nowMs >= att.expiresAtMs) {
         try {
-          ws.send(payload);
+          ws.close(4001, "token_expired");
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      for (const item of prepared) {
+        if (!isPathAllowedByPrefixes(item.pathLower, att.pathPrefixes)) continue;
+        try {
+          ws.send(item.payload);
         } catch {
           try {
             ws.close(1011, "send_failed");
@@ -650,21 +861,38 @@ export class ClankerDriveDO extends DurableObject<Env> {
     since?: number;
     limit?: number;
     maxBytes?: number;
+    pathPrefixes?: string[];
   }): Promise<DoResult<{ changes: FileRecord[]; latest_seq: number; has_more: boolean }>> {
     return this.runResult(() => {
       const since = Math.max(0, Math.floor(opts.since ?? 0));
       const limit = Math.min(500, Math.max(1, Math.floor(opts.limit ?? 100)));
       const maxBytes = Math.min(16 * 1024 * 1024, Math.max(1024, Math.floor(opts.maxBytes ?? 4 * 1024 * 1024)));
+      const pathPrefixes = canonicalizePathPrefixes(opts.pathPrefixes);
+      if (pathPrefixes !== undefined && pathPrefixes.length === 0) {
+        return { changes: [], latest_seq: this.currentSeq(), has_more: false };
+      }
 
-      const cursor = this.sql.exec(
-        `SELECT path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
-         FROM files
-         WHERE seq > ?
-         ORDER BY seq ASC
-         LIMIT ?`,
-        since,
-        limit + 1,
-      );
+      const rangeFilter = pathPrefixes ? this.buildPrefixRangeSql("path_lower", pathPrefixes) : null;
+      const cursor = rangeFilter
+        ? this.sql.exec(
+            `SELECT path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
+             FROM files
+             WHERE seq > ? AND ${rangeFilter.clause}
+             ORDER BY seq ASC
+             LIMIT ?`,
+            since,
+            ...rangeFilter.params,
+            limit + 1,
+          )
+        : this.sql.exec(
+            `SELECT path, path_lower, content, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
+             FROM files
+             WHERE seq > ?
+             ORDER BY seq ASC
+             LIMIT ?`,
+            since,
+            limit + 1,
+          );
 
       const changes: FileRecord[] = [];
       let totalBytes = 0;
@@ -691,29 +919,37 @@ export class ClankerDriveDO extends DurableObject<Env> {
 
   async listFiles(opts: {
     prefix?: string;
+    pathPrefixes?: string[];
   }): Promise<DoResult<{ count: number; latest_seq: number; files: FileMeta[] }>> {
     return this.runResult(() => {
       const prefix = normalizePrefix(opts.prefix);
       const prefixLen = Array.from(prefix).length;
-      const rows = prefix
-        ? (this.sql
-            .exec(
-              `SELECT path, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
-               FROM files
-               WHERE deleted = 0 AND substr(path, 1, ?) = ?
-               ORDER BY path ASC`,
-              prefixLen,
-              prefix,
-            )
-            .toArray() as unknown as Omit<RawFileRow, "content" | "path_lower">[])
-        : (this.sql
-            .exec(
-              `SELECT path, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
-               FROM files
-               WHERE deleted = 0
-               ORDER BY path ASC`,
-            )
-            .toArray() as unknown as Omit<RawFileRow, "content" | "path_lower">[]);
+      const pathPrefixes = canonicalizePathPrefixes(opts.pathPrefixes);
+      if (pathPrefixes !== undefined && pathPrefixes.length === 0) {
+        return { count: 0, latest_seq: this.currentSeq(), files: [] };
+      }
+
+      const clauses = ["deleted = 0"];
+      const params: unknown[] = [];
+      if (prefix) {
+        clauses.push("substr(path, 1, ?) = ?");
+        params.push(prefixLen, prefix);
+      }
+      if (pathPrefixes) {
+        const rangeFilter = this.buildPrefixRangeSql("path_lower", pathPrefixes);
+        clauses.push(rangeFilter.clause);
+        params.push(...rangeFilter.params);
+      }
+
+      const rows = this.sql
+        .exec(
+          `SELECT path, hash, size, seq, deleted, storage, content_type, blob_key, updated_at, updated_by
+           FROM files
+           WHERE ${clauses.join(" AND ")}
+           ORDER BY path ASC`,
+          ...params,
+        )
+        .toArray() as unknown as Omit<RawFileRow, "content" | "path_lower">[];
 
       return {
         count: rows.length,
@@ -745,6 +981,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
     q: string;
     prefix?: string;
     limit?: number;
+    pathPrefixes?: string[];
   }): Promise<DoResult<{ query: string; mode: "fts" | "like"; hits: SearchHit[] }>> {
     return this.runResult(() => {
       const q = (opts.q ?? "").trim();
@@ -757,39 +994,39 @@ export class ClankerDriveDO extends DurableObject<Env> {
       const prefix = normalizePrefix(opts.prefix);
       const prefixLen = Array.from(prefix).length;
       const limit = Math.min(100, Math.max(1, Math.floor(opts.limit ?? 20)));
+      const pathPrefixes = canonicalizePathPrefixes(opts.pathPrefixes);
+      if (pathPrefixes !== undefined && pathPrefixes.length === 0) {
+        return { query: q, mode: "fts" as const, hits: [] };
+      }
 
       const ftsQuery = buildFtsQuery(q);
       if (ftsQuery) {
         try {
-          const rows = prefix
-            ? (this.sql
-                .exec(
-                  `SELECT f.path, f.seq, f.size, f.storage, f.content_type, f.updated_at,
-                          snippet(files_fts, 1, '[', ']', '…', 24) AS snippet
-                   FROM files_fts
-                   JOIN files f ON f.path = files_fts.path
-                   WHERE files_fts MATCH ? AND f.deleted = 0 AND substr(f.path, 1, ?) = ?
-                   ORDER BY bm25(files_fts, 3.0, 1.0)
-                   LIMIT ?`,
-                  ftsQuery,
-                  prefixLen,
-                  prefix,
-                  limit,
-                )
-                .toArray() as unknown as SearchHit[])
-            : (this.sql
-                .exec(
-                  `SELECT f.path, f.seq, f.size, f.storage, f.content_type, f.updated_at,
-                          snippet(files_fts, 1, '[', ']', '…', 24) AS snippet
-                   FROM files_fts
-                   JOIN files f ON f.path = files_fts.path
-                   WHERE files_fts MATCH ? AND f.deleted = 0
-                   ORDER BY bm25(files_fts, 3.0, 1.0)
-                   LIMIT ?`,
-                  ftsQuery,
-                  limit,
-                )
-                .toArray() as unknown as SearchHit[]);
+          const ftsClauses = ["files_fts MATCH ?", "f.deleted = 0"];
+          const ftsParams: unknown[] = [ftsQuery];
+          if (prefix) {
+            ftsClauses.push("substr(f.path, 1, ?) = ?");
+            ftsParams.push(prefixLen, prefix);
+          }
+          if (pathPrefixes) {
+            const rangeFilter = this.buildPrefixRangeSql("f.path_lower", pathPrefixes);
+            ftsClauses.push(rangeFilter.clause);
+            ftsParams.push(...rangeFilter.params);
+          }
+          ftsParams.push(limit);
+
+          const rows = this.sql
+            .exec(
+              `SELECT f.path, f.seq, f.size, f.storage, f.content_type, f.updated_at,
+                      snippet(files_fts, 1, '[', ']', '…', 24) AS snippet
+               FROM files_fts
+               JOIN files f ON f.path = files_fts.path
+               WHERE ${ftsClauses.join(" AND ")}
+               ORDER BY bm25(files_fts, 3.0, 1.0)
+               LIMIT ?`,
+              ...ftsParams,
+            )
+            .toArray() as unknown as SearchHit[];
           if (rows.length > 0) {
             return {
               query: q,
@@ -811,44 +1048,31 @@ export class ClankerDriveDO extends DurableObject<Env> {
       }
 
       const lowerQ = q.toLowerCase();
-      const likeCursor = prefix
-        ? this.sql.exec(
-            `SELECT path, seq, size, storage, content_type, updated_at,
-                    instr(lower(content), ?) AS match_pos,
-                    length(content) AS content_len,
-                    substr(content, CASE WHEN instr(lower(content), ?) > 60 THEN instr(lower(content), ?) - 60 ELSE 1 END, 220) AS snippet_raw
-             FROM files
-             WHERE deleted = 0
-               AND substr(path, 1, ?) = ?
-               AND (instr(lower(path), ?) > 0 OR instr(lower(content), ?) > 0)
-             ORDER BY updated_at DESC
-             LIMIT ?`,
-            lowerQ,
-            lowerQ,
-            lowerQ,
-            prefixLen,
-            prefix,
-            lowerQ,
-            lowerQ,
-            limit,
-          )
-        : this.sql.exec(
-            `SELECT path, seq, size, storage, content_type, updated_at,
-                    instr(lower(content), ?) AS match_pos,
-                    length(content) AS content_len,
-                    substr(content, CASE WHEN instr(lower(content), ?) > 60 THEN instr(lower(content), ?) - 60 ELSE 1 END, 220) AS snippet_raw
-             FROM files
-             WHERE deleted = 0
-               AND (instr(lower(path), ?) > 0 OR instr(lower(content), ?) > 0)
-             ORDER BY updated_at DESC
-             LIMIT ?`,
-            lowerQ,
-            lowerQ,
-            lowerQ,
-            lowerQ,
-            lowerQ,
-            limit,
-          );
+      const likeClauses = ["deleted = 0"];
+      const likeParams: unknown[] = [lowerQ, lowerQ, lowerQ];
+      if (prefix) {
+        likeClauses.push("substr(path, 1, ?) = ?");
+        likeParams.push(prefixLen, prefix);
+      }
+      if (pathPrefixes) {
+        const rangeFilter = this.buildPrefixRangeSql("path_lower", pathPrefixes);
+        likeClauses.push(rangeFilter.clause);
+        likeParams.push(...rangeFilter.params);
+      }
+      likeClauses.push("(instr(lower(path), ?) > 0 OR instr(lower(content), ?) > 0)");
+      likeParams.push(lowerQ, lowerQ, limit);
+
+      const likeCursor = this.sql.exec(
+        `SELECT path, seq, size, storage, content_type, updated_at,
+                instr(lower(content), ?) AS match_pos,
+                length(content) AS content_len,
+                substr(content, CASE WHEN instr(lower(content), ?) > 60 THEN instr(lower(content), ?) - 60 ELSE 1 END, 220) AS snippet_raw
+         FROM files
+         WHERE ${likeClauses.join(" AND ")}
+         ORDER BY updated_at DESC
+         LIMIT ?`,
+        ...likeParams,
+      );
 
       const hits: SearchHit[] = [];
       for (const raw of likeCursor) {
@@ -950,7 +1174,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
     });
   }
 
-  async health(): Promise<
+  async health(opts?: { maxFileBytes?: number }): Promise<
     DoResult<{
       live_files: number;
       inline_files: number;
@@ -1010,11 +1234,11 @@ export class ClankerDriveDO extends DurableObject<Env> {
         blob_storage: this.hasR2(),
         direct_upload: this.hasDirectR2(),
         inline_max_bytes: this.inlineMaxBytes(),
-        worker_max_file_bytes: this.workerMaxFileBytes(),
+        worker_max_file_bytes: this.effectiveWorkerMaxFileBytes(opts?.maxFileBytes),
         direct_upload_threshold_bytes: this.directUploadThresholdBytes(),
         multipart_threshold_bytes: this.multipartThresholdBytes(),
         multipart_part_size_bytes: this.multipartPartSizeBytes(),
-        max_file_bytes: this.maxFileBytes(),
+        max_file_bytes: this.effectiveMaxFileBytes(opts?.maxFileBytes),
         db_size_bytes: this.sql.databaseSize,
       };
     });
@@ -1031,10 +1255,16 @@ export class ClankerDriveDO extends DurableObject<Env> {
     baseSeq?: number;
     force?: boolean;
     actor: string;
+    maxFileBytes?: number;
+    maxStorageBytes?: number;
   }): Promise<DoResult<FileRecord & { unchanged?: boolean }>> {
     let normalized: { path: string; pathLower: string };
     let validated: { content: string; size: number };
-    const maxAllowed = this.hasR2() ? this.maxFileBytes() : MAX_FILE_BYTES;
+    const cappedNoR2 =
+      opts.maxFileBytes !== undefined && Number.isSafeInteger(opts.maxFileBytes) && opts.maxFileBytes > 0
+        ? Math.min(MAX_FILE_BYTES, opts.maxFileBytes)
+        : MAX_FILE_BYTES;
+    const maxAllowed = this.hasR2() ? this.effectiveMaxFileBytes(opts.maxFileBytes) : cappedNoR2;
     try {
       normalized = normalizePath(opts.path);
       validated = validateContent(opts.content, maxAllowed);
@@ -1127,6 +1357,8 @@ export class ClankerDriveDO extends DurableObject<Env> {
           return { ...toFileRecord(existing), unchanged: true };
         }
 
+        this.assertStorageQuota(size, existing && existing.deleted === 0 ? existing.size : 0, opts.maxStorageBytes);
+
         // Spill to R2 if R2 is bound and content exceeds inline cap or DO is under storage pressure.
         if (this.hasR2() && (size > this.inlineMaxBytes() || this.sql.databaseSize >= this.pressureBytes())) {
           throw new DriveError(0, "spill_to_r2", "content should be stored in R2", {
@@ -1207,10 +1439,21 @@ export class ClankerDriveDO extends DurableObject<Env> {
     baseSeq?: number;
     force?: boolean;
     registerInFlight?: boolean;
+    blobPrefix?: string;
+    pathPrefixes?: string[];
+    maxFileBytes?: number;
+    maxStorageBytes?: number;
   }): Promise<
     DoResult<
       | { status: "unchanged"; file: FileRecord }
-      | { status: "proceed"; path: string; blob_key: string; blob_referenced: boolean; lease_id?: string }
+      | {
+          status: "proceed";
+          path: string;
+          blob_key: string;
+          blob_referenced: boolean;
+          blob_exists_in_drive: boolean;
+          lease_id?: string;
+        }
     >
   > {
     return this.runResult(() => {
@@ -1219,13 +1462,16 @@ export class ClankerDriveDO extends DurableObject<Env> {
         throw new DriveError(400, "invalid_hash", "hash must be a 64-character hex SHA-256");
       }
       const hash = opts.hash.toLowerCase();
-      if (!Number.isSafeInteger(opts.size) || opts.size < 0 || opts.size > this.maxFileBytes()) {
-        throw new DriveError(413, "file_too_large", `file exceeds ${this.maxFileBytes()} bytes`, {
+      const maxAllowed = this.effectiveMaxFileBytes(opts.maxFileBytes);
+      if (!Number.isSafeInteger(opts.size) || opts.size < 0 || opts.size > maxAllowed) {
+        throw new DriveError(413, "file_too_large", `file exceeds ${maxAllowed} bytes`, {
           size: opts.size,
-          max_bytes: this.maxFileBytes(),
+          max_bytes: maxAllowed,
         });
       }
-      const blobKey = `blobs/${hash}`;
+      const prefix = normalizeBlobPrefix(opts.blobPrefix);
+      const blobKey = `${prefix}${hash}`;
+      const canonicalPrefixes = canonicalizePathPrefixes(opts.pathPrefixes);
       const nowMs = Date.now();
       this.pruneBlobLocks(nowMs);
       if (this.gcDeletingBlobs.has(blobKey)) {
@@ -1302,12 +1548,15 @@ export class ClankerDriveDO extends DurableObject<Env> {
         return { status: "unchanged" as const, file: toFileRecord(existing) };
       }
 
+      this.assertStorageQuota(opts.size, existing && existing.deleted === 0 ? existing.size : 0, opts.maxStorageBytes);
+
       const leaseId = opts.registerInFlight === false ? undefined : this.addInFlightLease(blobKey, nowMs);
       return {
         status: "proceed" as const,
         path,
         blob_key: blobKey,
-        blob_referenced: this.isBlobReferenced(blobKey),
+        blob_referenced: this.isBlobAccessibleSync(blobKey, canonicalPrefixes),
+        blob_exists_in_drive: this.isBlobReferenced(blobKey),
         ...(leaseId ? { lease_id: leaseId } : {}),
       };
     });
@@ -1320,6 +1569,10 @@ export class ClankerDriveDO extends DurableObject<Env> {
     size: number;
     contentType?: string;
     blobKey: string;
+    blobPrefix?: string;
+    pathPrefixes?: string[];
+    maxFileBytes?: number;
+    maxStorageBytes?: number;
     baseSeq?: number;
     force?: boolean;
     dedupSkippedPut?: boolean;
@@ -1335,12 +1588,15 @@ export class ClankerDriveDO extends DurableObject<Env> {
     const res = this.runResult(() =>
       this.ctx.storage.transactionSync(() => {
         const { path, pathLower } = normalizePath(opts.path);
-        if (!isValidSha256Hex(hash) || blobKey !== `blobs/${hash}`) {
+        const prefix = normalizeBlobPrefix(opts.blobPrefix);
+        if (!isValidSha256Hex(hash) || blobKey !== `${prefix}${hash}`) {
           throw new DriveError(400, "invalid_hash", "invalid blob hash or key");
         }
-        if (!Number.isSafeInteger(opts.size) || opts.size < 0 || opts.size > this.maxFileBytes()) {
-          throw new DriveError(413, "file_too_large", `file exceeds ${this.maxFileBytes()} bytes`);
+        const maxAllowed = this.effectiveMaxFileBytes(opts.maxFileBytes);
+        if (!Number.isSafeInteger(opts.size) || opts.size < 0 || opts.size > maxAllowed) {
+          throw new DriveError(413, "file_too_large", `file exceeds ${maxAllowed} bytes`);
         }
+        const canonicalPrefixes = canonicalizePathPrefixes(opts.pathPrefixes);
         const contentType = sanitizeContentType(opts.contentType, DEFAULT_BINARY_CONTENT_TYPE);
 
         const liveLower = this.sql
@@ -1427,10 +1683,17 @@ export class ClankerDriveDO extends DurableObject<Env> {
           throw new DriveError(503, "retry_later", "blob is currently undergoing garbage collection; retry shortly");
         }
 
-        // If the Worker skipped R2.put via dedup, re-verify the blob is still referenced inside the txn.
-        if (opts.dedupSkippedPut && !this.isBlobReferenced(blobKey)) {
+        // If the Worker skipped R2.put via dedup, re-verify the blob is still accessible inside the txn.
+        if (opts.dedupSkippedPut && !this.isBlobAccessibleSync(blobKey, canonicalPrefixes)) {
           throw new DriveError(404, "blob_missing", "blob is no longer referenced; upload required");
         }
+
+        this.assertStorageQuota(
+          opts.size,
+          existing && existing.deleted === 0 ? existing.size : 0,
+          opts.maxStorageBytes,
+          opts.deleteUploadId,
+        );
 
         const seq = this.nextSeq();
         this.sql.exec(
@@ -1502,6 +1765,8 @@ export class ClankerDriveDO extends DurableObject<Env> {
     newStr: string;
     baseSeq?: number;
     actor: string;
+    maxFileBytes?: number;
+    maxStorageBytes?: number;
   }): Promise<DoResult<FileRecord & { unchanged?: boolean }>> {
     let normalized: { path: string; pathLower: string };
     try {
@@ -1571,6 +1836,8 @@ export class ClankerDriveDO extends DurableObject<Env> {
       contentType: existing.content_type,
       baseSeq: existing.seq,
       actor: opts.actor,
+      maxFileBytes: opts.maxFileBytes,
+      maxStorageBytes: opts.maxStorageBytes,
     });
   }
 
@@ -1824,6 +2091,8 @@ export class ClankerDriveDO extends DurableObject<Env> {
     path: string;
     seq: number;
     actor: string;
+    maxFileBytes?: number;
+    maxStorageBytes?: number;
   }): Promise<DoResult<FileRecord>> {
     const now = new Date().toISOString();
     let notify: ChangeNotify | null = null;
@@ -1868,6 +2137,14 @@ export class ClankerDriveDO extends DurableObject<Env> {
         }
 
         this.assertNoPrefixCollision(pathLower);
+
+        const maxAllowed = this.effectiveMaxFileBytes(opts.maxFileBytes);
+        if (ver.size > maxAllowed) {
+          throw new DriveError(413, "file_too_large", `restored version exceeds max file size (${maxAllowed} bytes)`);
+        }
+
+        const existingLiveSize = liveLower && liveLower.path === path ? liveLower.size : 0;
+        this.assertStorageQuota(ver.size, existingLiveSize, opts.maxStorageBytes);
 
         const storage = normStorage(ver.storage);
         const contentType = ver.content_type || DEFAULT_TEXT_CONTENT_TYPE;
@@ -1952,6 +2229,8 @@ export class ClankerDriveDO extends DurableObject<Env> {
     baseSeq?: number;
     force?: boolean;
     actor: string;
+    ownerTokenHash?: string;
+    maxStorageBytes?: number;
     ttlMs: number;
     leaseId?: string;
   }): Promise<DoResult<UploadSession>> {
@@ -1969,17 +2248,29 @@ export class ClankerDriveDO extends DurableObject<Env> {
         if (Number(totalActiveRow?.cnt ?? 0) >= 256) {
           throw new DriveError(429, "too_many_uploads", "too many concurrent active upload sessions; retry later");
         }
-        const actorActiveRow = this.sql
-          .exec(`SELECT COUNT(*) AS cnt FROM upload_sessions WHERE actor = ? AND expires_at > ?`, opts.actor, nowMs)
-          .toArray()[0] as { cnt?: number } | undefined;
-        if (Number(actorActiveRow?.cnt ?? 0) >= 32) {
+        const ownerActiveRow = opts.ownerTokenHash
+          ? (this.sql
+              .exec(
+                `SELECT COUNT(*) AS cnt FROM upload_sessions WHERE owner_token_hash = ? AND expires_at > ?`,
+                opts.ownerTokenHash,
+                nowMs,
+              )
+              .toArray()[0] as { cnt?: number } | undefined)
+          : (this.sql
+              .exec(`SELECT COUNT(*) AS cnt FROM upload_sessions WHERE actor = ? AND expires_at > ?`, opts.actor, nowMs)
+              .toArray()[0] as { cnt?: number } | undefined);
+        if (Number(ownerActiveRow?.cnt ?? 0) >= 32) {
           throw new DriveError(429, "too_many_uploads", "too many concurrent active upload sessions for this token");
         }
+        const existingRow = this.sql
+          .exec(`SELECT size FROM files WHERE path = ? AND deleted = 0`, opts.path)
+          .toArray()[0] as { size?: number } | undefined;
+        this.assertStorageQuota(opts.size, Number(existingRow?.size ?? 0), opts.maxStorageBytes);
         this.sql.exec(
           `INSERT INTO upload_sessions (
              upload_id, mode, r2_upload_id, path, hash, blob_key, size, content_type,
-             part_size, total_parts, base_seq, force, actor, created_at, expires_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             part_size, total_parts, base_seq, force, actor, owner_token_hash, created_at, expires_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           opts.uploadId,
           opts.mode,
           opts.r2UploadId ?? null,
@@ -1993,6 +2284,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
           opts.baseSeq ?? null,
           opts.force ? 1 : 0,
           opts.actor,
+          opts.ownerTokenHash ?? null,
           nowMs,
           expiresAt,
         );
@@ -2010,6 +2302,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
           base_seq: opts.baseSeq ?? null,
           force: Boolean(opts.force),
           actor: opts.actor,
+          owner_token_hash: opts.ownerTokenHash ?? null,
           created_at: nowMs,
           expires_at: expiresAt,
         };
@@ -2034,13 +2327,31 @@ export class ClankerDriveDO extends DurableObject<Env> {
       base_seq: row.base_seq !== null && row.base_seq !== undefined ? Number(row.base_seq) : null,
       force: Number(row.force) !== 0,
       actor: String(row.actor),
+      owner_token_hash: row.owner_token_hash ? String(row.owner_token_hash) : null,
       created_at: Number(row.created_at),
       expires_at: Number(row.expires_at),
     };
   }
 
+  private assertUploadSessionOwner(sess: UploadSession, actor?: string, ownerTokenHash?: string): void {
+    if (sess.owner_token_hash && ownerTokenHash !== undefined) {
+      if (sess.owner_token_hash !== ownerTokenHash) {
+        throw new DriveError(403, "forbidden", "upload session belongs to a different token");
+      }
+      return;
+    }
+    if (actor !== undefined && sess.actor !== actor) {
+      throw new DriveError(403, "forbidden", "upload session belongs to a different token");
+    }
+  }
+
   /** Fetch an active upload session, optionally extending its lease TTL (capped at 24h from creation). */
-  async getUploadSession(uploadId: string, extendMs?: number, actor?: string): Promise<DoResult<UploadSession>> {
+  async getUploadSession(
+    uploadId: string,
+    extendMs?: number,
+    actor?: string,
+    ownerTokenHash?: string,
+  ): Promise<DoResult<UploadSession>> {
     return this.runResult(() => {
       const row = this.sql
         .exec(`SELECT * FROM upload_sessions WHERE upload_id = ?`, uploadId)
@@ -2049,9 +2360,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
         throw new DriveError(404, "upload_not_found", `upload session '${uploadId}' not found`);
       }
       const sess = this.rowToUploadSession(row);
-      if (actor !== undefined && sess.actor !== actor) {
-        throw new DriveError(403, "forbidden", "upload session belongs to a different token");
-      }
+      this.assertUploadSessionOwner(sess, actor, ownerTokenHash);
       const nowMs = Date.now();
       if (sess.expires_at <= nowMs) {
         throw new DriveError(410, "upload_expired", `upload session '${uploadId}' has expired`);
@@ -2069,16 +2378,18 @@ export class ClankerDriveDO extends DurableObject<Env> {
   }
 
   /** Delete an upload session row (after abort or cron cleanup). */
-  async deleteUploadSession(uploadId: string, actor?: string): Promise<DoResult<{ deleted: boolean; session?: UploadSession }>> {
+  async deleteUploadSession(
+    uploadId: string,
+    actor?: string,
+    ownerTokenHash?: string,
+  ): Promise<DoResult<{ deleted: boolean; session?: UploadSession }>> {
     return this.runResult(() => {
       const row = this.sql
         .exec(`SELECT * FROM upload_sessions WHERE upload_id = ?`, uploadId)
         .toArray()[0] as Record<string, unknown> | undefined;
       if (!row) return { deleted: false };
       const session = this.rowToUploadSession(row);
-      if (actor !== undefined && session.actor !== actor) {
-        throw new DriveError(403, "forbidden", "upload session belongs to a different token");
-      }
+      this.assertUploadSessionOwner(session, actor, ownerTokenHash);
       this.sql.exec(`DELETE FROM upload_sessions WHERE upload_id = ?`, uploadId);
       return { deleted: true, session };
     });
@@ -2097,6 +2408,11 @@ export class ClankerDriveDO extends DurableObject<Env> {
   async completeUploadSession(opts: {
     uploadId: string;
     actor: string;
+    ownerTokenHash?: string;
+    blobPrefix?: string;
+    pathPrefixes?: string[];
+    maxFileBytes?: number;
+    maxStorageBytes?: number;
   }): Promise<DoResult<FileRecord & { unchanged?: boolean }>> {
     const row = this.sql
       .exec(`SELECT * FROM upload_sessions WHERE upload_id = ?`, opts.uploadId)
@@ -2105,8 +2421,13 @@ export class ClankerDriveDO extends DurableObject<Env> {
       return { ok: false, status: 404, code: "upload_not_found", message: `upload session '${opts.uploadId}' not found` };
     }
     const sess = this.rowToUploadSession(row);
-    if (sess.actor !== opts.actor) {
-      return { ok: false, status: 403, code: "forbidden", message: "upload session belongs to a different token" };
+    try {
+      this.assertUploadSessionOwner(sess, opts.actor, opts.ownerTokenHash);
+    } catch (err) {
+      if (err instanceof DriveError) {
+        return { ok: false, status: err.status, code: err.code, message: err.message, details: err.details };
+      }
+      throw err;
     }
     if (sess.expires_at <= Date.now()) {
       return { ok: false, status: 410, code: "upload_expired", message: `upload session '${opts.uploadId}' has expired` };
@@ -2117,12 +2438,16 @@ export class ClankerDriveDO extends DurableObject<Env> {
       size: sess.size,
       contentType: sess.content_type,
       blobKey: sess.blob_key,
+      blobPrefix: opts.blobPrefix,
+      pathPrefixes: opts.pathPrefixes,
+      maxFileBytes: opts.maxFileBytes,
+      maxStorageBytes: opts.maxStorageBytes,
       baseSeq: sess.base_seq ?? undefined,
       force: sess.force,
       deleteUploadId: opts.uploadId,
       actor: opts.actor,
     });
-    if (!res.ok && res.status === 409) {
+    if (!res.ok && (res.status === 409 || res.status === 402)) {
       this.sql.exec(`DELETE FROM upload_sessions WHERE upload_id = ?`, opts.uploadId);
     }
     return res;

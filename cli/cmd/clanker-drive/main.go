@@ -40,6 +40,9 @@ func writeUsage(w io.Writer) {
 	fmt.Fprint(w, `clanker-drive — live-synced drive for AI agents (text + arbitrary files)
 
 Sync & daemon:
+  clanker-drive login [--url URL] [--dir ~/clanker-drive] [--device NAME] [--drive SLUG]
+  clanker-drive logout                               Revoke token and clear local credentials
+  clanker-drive whoami                               Show authenticated user, drive, and token scope
   clanker-drive init [--url URL] [--token TOKEN] [--dir ~/clanker-drive] [--device NAME]
   clanker-drive sync                                 One-shot two-way sync of ~/clanker-drive
   clanker-drive daemon [--log-file FILE]             Run foreground live sync daemon
@@ -574,6 +577,13 @@ func main() {
 	}
 
 	switch cmd {
+	case "login":
+		cmdLogin(ctx, cfg, rest, globalJSON)
+	case "logout":
+		cmdLogout(ctx, cfg, rest, globalJSON)
+	case "whoami":
+		api := requireAuth(cfg)
+		cmdWhoami(ctx, cfg, api, rest, globalJSON)
 	case "init":
 		cmdInit(cfg, rest, globalJSON)
 	case "sync":

@@ -1,0 +1,29 @@
+{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "es2022",
+    "moduleResolution": "bundler",
+    "lib": ["es2023"],
+    "types": ["@cloudflare/workers-types"],
+    "strict": true,
+    "declaration": true,
+    "declarationMap": false,
+    "sourceMap": false,
+    "outDir": "./dist/worker",
+    "rootDir": "./worker/src",
+    "rewriteRelativeImportExtensions": true,
+    "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true
+  },
+  "include": [
+    "worker/src/lib.ts",
+    "worker/src/drive-do.ts",
+    "worker/src/mcp.ts",
+    "worker/src/auth.ts",
+    "worker/src/paths.ts",
+    "worker/src/r2-s3.ts",
+    "worker/src/env.d.ts"
+  ]
+}

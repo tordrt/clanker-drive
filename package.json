@@ -1,13 +1,26 @@
 {
   "name": "clanker-drive",
-  "version": "0.2.0",
-  "private": true,
+  "version": "0.3.0",
   "description": "clanker-drive: live-synced Markdown drive for AI agents (Cloudflare SQLite Durable Object + single Go daemon & CLI)",
   "type": "module",
+  "exports": {
+    "./worker": {
+      "types": "./dist/worker/lib.d.ts",
+      "default": "./dist/worker/lib.js"
+    },
+    "./paths": {
+      "types": "./dist/worker/paths.d.ts",
+      "default": "./dist/worker/paths.js"
+    }
+  },
+  "files": [
+    "dist/worker"
+  ],
   "scripts": {
     "build": "node scripts/build-release.mjs",
     "build:host": "node scripts/build-release.mjs --host-only",
-    "typecheck": "tsc --noEmit",
+    "build:lib": "tsc -p tsconfig.lib.json",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.lib.json --noEmit",
     "dev": "npm run build:host && wrangler dev",
     "deploy": "npm run build && wrangler deploy",
     "test:go": "cd cli && go test -v ./...",

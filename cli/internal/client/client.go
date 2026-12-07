@@ -192,6 +192,70 @@ const (
 // ErrStreamLimitExceeded is returned by downloadStream when the response exceeds maxBytes.
 var ErrStreamLimitExceeded = errors.New("downloaded stream exceeds byte limit")
 
+// ErrAuthRevoked indicates the bearer token was revoked or expired (HTTP 401 or WS 4001).
+var ErrAuthRevoked = errors.New("token revoked or expired")
+
+// IsAuthError returns true when err represents an expired or revoked bearer token.
+func IsAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrAuthRevoked) {
+		return true
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.Status == http.StatusUnauthorized {
+		return true
+	}
+	if websocket.CloseStatus(err) == 4001 {
+		return true
+	}
+	return false
+}
+
+type DeviceAuthRequest struct {
+	DeviceName     string `json:"device_name"`
+	DeviceOS       string `json:"device_os,omitempty"`
+	DeviceArch     string `json:"device_arch,omitempty"`
+	CLIVersion     string `json:"cli_version,omitempty"`
+	RequestedDrive string `json:"requested_drive,omitempty"`
+}
+
+type DeviceAuthResponse struct {
+	DeviceCode              string `json:"device_code"`
+	UserCode                string `json:"user_code"`
+	VerificationURI         string `json:"verification_uri"`
+	VerificationURIComplete string `json:"verification_uri_complete"`
+	ExpiresIn               int    `json:"expires_in"`
+	Interval                int    `json:"interval"`
+}
+
+type DeviceTokenResponse struct {
+	AccessToken string `json:"access_token"`
+	TokenType   string `json:"token_type"`
+	DriveURL    string `json:"drive_url"`
+	DriveID     string `json:"drive_id"`
+	DriveName   string `json:"drive_name"`
+	DriveSlug   string `json:"drive_slug"`
+	DeviceID    string `json:"device_id"`
+	UserEmail   string `json:"user_email"`
+}
+
+type WhoamiResponse struct {
+	UserID       string   `json:"user_id"`
+	Email        string   `json:"email"`
+	Plan         string   `json:"plan"`
+	DriveID      string   `json:"drive_id"`
+	DriveSlug    string   `json:"drive_slug"`
+	DriveName    string   `json:"drive_name"`
+	TokenID      string   `json:"token_id"`
+	TokenKind    string   `json:"token_kind"`
+	TokenName    string   `json:"token_name"`
+	Scope        string   `json:"scope"`
+	PathPrefixes []string `json:"path_prefixes,omitempty"`
+	ExpiresAt    string   `json:"expires_at,omitempty"`
+}
+
 // ValidateBaseURL enforces HTTPS for non-loopback hosts unless CLANKER_DRIVE_ALLOW_INSECURE_HTTP=1.
 func ValidateBaseURL(raw string) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
@@ -889,10 +953,13 @@ func (c *Client) WatchWS(ctx context.Context, onConnect func(), onNotify func(Ch
 
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer "+c.Token)
-	conn, _, err := websocket.Dial(dialCtx, wsEndpoint, &websocket.DialOptions{
+	conn, resp, err := websocket.Dial(dialCtx, wsEndpoint, &websocket.DialOptions{
 		HTTPHeader: headers,
 	})
 	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
+			return fmt.Errorf("%w: websocket dial 401", ErrAuthRevoked)
+		}
 		return err
 	}
 	defer conn.CloseNow()
@@ -945,6 +1012,9 @@ func (c *Client) WatchWS(ctx context.Context, onConnect func(), onNotify func(Ch
 				_ = conn.Close(websocket.StatusNormalClosure, "shutdown")
 				return ctx.Err()
 			}
+			if websocket.CloseStatus(err) == 4001 {
+				return fmt.Errorf("%w: %v", ErrAuthRevoked, err)
+			}
 			return err
 		}
 		if msgType != websocket.MessageText {
@@ -958,4 +1028,115 @@ func (c *Client) WatchWS(ctx context.Context, onConnect func(), onNotify func(Ch
 			onNotify(evt)
 		}
 	}
+}
+
+// StartDeviceAuth initiates an RFC 8628 OAuth Device Authorization Flow.
+func StartDeviceAuth(ctx context.Context, baseURL string, reqBody DeviceAuthRequest) (DeviceAuthResponse, error) {
+	var out DeviceAuthResponse
+	if err := ValidateBaseURL(baseURL); err != nil {
+		return out, err
+	}
+	payload, err := json.Marshal(reqBody)
+	if err != nil {
+		return out, err
+	}
+	endpoint := strings.TrimRight(baseURL, "/") + "/oauth/device/code"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return out, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	httpClient := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return out, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return out, fmt.Errorf("unexpected redirect (%d) from device auth endpoint", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return out, err
+	}
+	if resp.StatusCode >= 400 {
+		return out, parseAPIError(resp.StatusCode, raw)
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return out, fmt.Errorf("decode device auth response: %w", err)
+	}
+	return out, nil
+}
+
+// PollDeviceToken polls POST /oauth/device/token once.
+// If the server returns an OAuth error (e.g. authorization_pending, slow_down, access_denied, expired_token),
+// oauthErr is populated and err is nil.
+func PollDeviceToken(ctx context.Context, baseURL, deviceCode string) (DeviceTokenResponse, string, error) {
+	var out DeviceTokenResponse
+	if err := ValidateBaseURL(baseURL); err != nil {
+		return out, "", err
+	}
+	payload, err := json.Marshal(map[string]string{"device_code": deviceCode})
+	if err != nil {
+		return out, "", err
+	}
+	endpoint := strings.TrimRight(baseURL, "/") + "/oauth/device/token"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return out, "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	httpClient := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return out, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return out, "", fmt.Errorf("unexpected redirect (%d) from device token endpoint", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return out, "", err
+	}
+	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusTooManyRequests {
+		var oauthErr struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &oauthErr) == nil && oauthErr.Error != "" {
+			return out, oauthErr.Error, nil
+		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return out, "slow_down", nil
+		}
+	}
+	if resp.StatusCode >= 400 {
+		return out, "", parseAPIError(resp.StatusCode, raw)
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return out, "", fmt.Errorf("decode device token response: %w", err)
+	}
+	return out, "", nil
+}
+
+// Whoami returns identity and drive info for hosted tokens (404 on self-hosted servers).
+func (c *Client) Whoami(ctx context.Context) (WhoamiResponse, error) {
+	var out WhoamiResponse
+	err := c.doJSON(ctx, http.MethodGet, "/v1/whoami", nil, nil, &out)
+	return out, err
+}
+
+// Logout revokes the current token on the server (best-effort).
+func (c *Client) Logout(ctx context.Context) error {
+	return c.doJSON(ctx, http.MethodPost, "/v1/auth/logout", nil, map[string]any{}, nil)
 }

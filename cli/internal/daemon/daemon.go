@@ -146,7 +146,10 @@ func Run(ctx context.Context, cfg config.Config, opts Options) error {
 	wsConnected := make(chan struct{}, 1)
 	wsWake := make(chan struct{}, 1)
 	wsDisconnected := make(chan error, 4)
+	wsAuthErr := make(chan error, 4)
 	var maxNotifiedSeq atomic.Int64
+	var authPaused atomic.Bool
+	const authRetryInterval = 15 * time.Minute
 
 	// Reconnecting notify-only WebSocket goroutine.
 	go func() {
@@ -162,6 +165,7 @@ func Run(ctx context.Context, cfg config.Config, opts Options) error {
 				func() {
 					connectedAt = time.Now()
 					backoff = 1 * time.Second
+					authPaused.Store(false)
 					select {
 					case wsConnected <- struct{}{}:
 					default:
@@ -186,6 +190,22 @@ func Run(ctx context.Context, cfg config.Config, opts Options) error {
 			if ctx.Err() != nil {
 				return
 			}
+			if client.IsAuthError(err) {
+				authPaused.Store(true)
+				select {
+				case wsAuthErr <- err:
+				default:
+				}
+				logger.Warn("authentication revoked or expired; pausing reconnects", "retry_in", authRetryInterval, "err", err)
+				timer := time.NewTimer(authRetryInterval)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				continue
+			}
 			if !connectedAt.IsZero() && time.Since(connectedAt) > 10*time.Second {
 				backoff = 1 * time.Second
 			}
@@ -208,6 +228,17 @@ func Run(ctx context.Context, cfg config.Config, opts Options) error {
 		}
 	}()
 
+	const authErrMessage = "Token revoked or expired; run 'clanker-drive login'"
+	var lastAuthProbe time.Time
+	enterAuthError := func(err error) {
+		authPaused.Store(true)
+		lastAuthProbe = time.Now()
+		status.State = "auth_error"
+		status.LastError = authErrMessage
+		writeStatus()
+		logger.Warn("daemon paused due to auth error", "err", err)
+	}
+
 	runFullSync := func(reason string) {
 		var sum kbsync.Summary
 		err := withSyncLock(func() error {
@@ -217,11 +248,18 @@ func Run(ctx context.Context, cfg config.Config, opts Options) error {
 		})
 		if err != nil {
 			if ctx.Err() == nil {
+				if client.IsAuthError(err) {
+					enterAuthError(err)
+					return
+				}
 				logger.Warn("sync failed", "reason", reason, "err", err)
 				status.LastError = err.Error()
 				writeStatus()
 			}
 			return
+		}
+		if authPaused.Swap(false) && status.State == "auth_error" {
+			status.State = "reconnecting"
 		}
 		status.LastError = ""
 		status.LastSyncAt = time.Now().UTC().Format(time.RFC3339)
@@ -257,7 +295,13 @@ func Run(ctx context.Context, cfg config.Config, opts Options) error {
 			writeStatus()
 			runFullSync("ws-connect")
 
+		case err := <-wsAuthErr:
+			enterAuthError(err)
+
 		case err := <-wsDisconnected:
+			if authPaused.Load() {
+				continue
+			}
 			status.State = "reconnecting"
 			if err != nil {
 				status.LastError = err.Error()
@@ -265,7 +309,7 @@ func Run(ctx context.Context, cfg config.Config, opts Options) error {
 			writeStatus()
 
 		case <-wsWake:
-			if maxNotifiedSeq.Load() <= engine.LastSeq() {
+			if authPaused.Load() || maxNotifiedSeq.Load() <= engine.LastSeq() {
 				continue
 			}
 			var pullRes kbsync.PullResult
@@ -283,6 +327,9 @@ func Run(ctx context.Context, cfg config.Config, opts Options) error {
 				toPush = append(toPush, pullRes.Merged...)
 				if len(toPush) > 0 {
 					if _, pushErr := engine.PushPaths(ctx, toPush); pushErr != nil && ctx.Err() == nil {
+						if client.IsAuthError(pushErr) {
+							return pushErr
+						}
 						logger.Warn("push conflict/merged files failed", "err", pushErr)
 					}
 				}
@@ -290,6 +337,10 @@ func Run(ctx context.Context, cfg config.Config, opts Options) error {
 			})
 			if err != nil {
 				if ctx.Err() == nil {
+					if client.IsAuthError(err) {
+						enterAuthError(err)
+						continue
+					}
 					logger.Warn("pull on notify failed", "err", err)
 					status.LastError = err.Error()
 					writeStatus()
@@ -313,6 +364,9 @@ func Run(ctx context.Context, cfg config.Config, opts Options) error {
 			if !ok {
 				return nil
 			}
+			if authPaused.Load() {
+				continue
+			}
 			if batch.FullRescan {
 				runFullSync("watch-rescan")
 				continue
@@ -325,6 +379,10 @@ func Run(ctx context.Context, cfg config.Config, opts Options) error {
 			})
 			if err != nil {
 				if ctx.Err() == nil {
+					if client.IsAuthError(err) {
+						enterAuthError(err)
+						continue
+					}
 					logger.Warn("push failed", "paths", len(batch.Paths), "err", err)
 					status.LastError = err.Error()
 					writeStatus()
@@ -346,6 +404,9 @@ func Run(ctx context.Context, cfg config.Config, opts Options) error {
 			}
 
 		case <-sweepTicker.C:
+			if authPaused.Load() && time.Since(lastAuthProbe) < authRetryInterval {
+				continue
+			}
 			runFullSync("safety-sweep")
 		}
 	}
