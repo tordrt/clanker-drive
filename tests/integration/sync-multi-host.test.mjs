@@ -731,4 +731,105 @@ test("multi-host sync: network partition, .clankerignore E2E, 3+ hosts/RO, and S
       diag,
     );
   });
+
+  // -------------------------------------------------------------------------
+  // 6. Automatic clean 3-way line merge for non-overlapping edits
+  // -------------------------------------------------------------------------
+  await t.test("clean 3-way merge for non-overlapping edits across partitioned hosts", async () => {
+    const baseContent = [
+      "# Shared Notes",
+      "",
+      "## Section A",
+      "alpha: v1",
+      "",
+      "## Shared Context",
+      "unchanged middle line",
+      "",
+      "## Section B",
+      "beta: v1",
+      "",
+    ].join("\n");
+    const hostAEdit = baseContent.replace("alpha: v1", "alpha: edited-by-host-a");
+    const hostBEdit = baseContent.replace("beta: v1", "beta: edited-by-host-b");
+    const expectedMerged = baseContent
+      .replace("alpha: v1", "alpha: edited-by-host-a")
+      .replace("beta: v1", "beta: edited-by-host-b");
+
+    hostA.writeFile("merge/doc.md", baseContent);
+    await waitUntil(
+      () =>
+        hostB.exists("merge/doc.md") &&
+        hostB.readText("merge/doc.md") === baseContent &&
+        hostC.exists("merge/doc.md") &&
+        hostRO.exists("merge/doc.md"),
+      10_000,
+      "initial merge/doc.md synced to all hosts",
+      diag,
+    );
+
+    // Partition host-b while keeping its daemon alive.
+    proxyB.disconnect();
+    await waitUntil(
+      () => hostB.readStatus()?.state === "reconnecting",
+      8_000,
+      "host-b detects disconnect for merge test",
+      diag,
+    );
+
+    // Non-overlapping edits on host-a (Section A) and host-b (Section B).
+    hostA.writeFile("merge/doc.md", hostAEdit);
+    await waitUntil(
+      async () => {
+        const r = await fetch(`${baseUrl}/v1/file?path=merge/doc.md`, {
+          headers: { Authorization: `Bearer ${RO_TOKEN}` },
+        });
+        if (!r.ok) return false;
+        const f = await r.json();
+        return f.content === hostAEdit;
+      },
+      8_000,
+      "host-a Section A edit committed while host-b is partitioned",
+      diag,
+    );
+
+    const logLenBefore = hostB.logs.length;
+    hostB.writeFile("merge/doc.md", hostBEdit);
+    await waitUntil(
+      () => hostB.logs.slice(logLenBefore).includes("push failed"),
+      8_000,
+      "host-b local push fails while partitioned",
+      diag,
+    );
+
+    // Heal partition and verify clean 3-way merge convergence across all 4 hosts.
+    proxyB.reconnect();
+    await waitUntil(
+      () =>
+        hostB.readStatus()?.state === "connected" &&
+        hostA.readText("merge/doc.md") === expectedMerged &&
+        hostB.readText("merge/doc.md") === expectedMerged &&
+        hostC.readText("merge/doc.md") === expectedMerged &&
+        hostRO.readText("merge/doc.md") === expectedMerged,
+      20_000,
+      "all 4 hosts converge to cleanly 3-way merged merge/doc.md",
+      diag,
+    );
+
+    for (const h of [hostA, hostB, hostC, hostRO]) {
+      const files = fs.readdirSync(path.join(h.dir, "merge"));
+      const conflictFiles = files.filter((f) => f.includes(".conflict-"));
+      assert.deepEqual(conflictFiles, [], `${h.name} must not create .conflict-* files on clean 3-way merge`);
+      assert.equal(h.readText("merge/doc.md").includes("<<<<<<<"), false, "never write git conflict markers");
+    }
+
+    // Verify no echo loops after merge convergence.
+    const hm1 = await (
+      await fetch(`${baseUrl}/v1/health`, { headers: { Authorization: `Bearer ${RO_TOKEN}` } })
+    ).json();
+    await new Promise((r) => setTimeout(r, 1_500));
+    const hm2 = await (
+      await fetch(`${baseUrl}/v1/health`, { headers: { Authorization: `Bearer ${RO_TOKEN}` } })
+    ).json();
+    assert.equal(hm2.latest_seq, hm1.latest_seq, "no echo loops after 3-way merge across 4 daemons");
+  });
 });

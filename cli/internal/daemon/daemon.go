@@ -225,12 +225,13 @@ func Run(ctx context.Context, cfg config.Config, opts Options) error {
 		status.LastError = ""
 		status.LastSyncAt = time.Now().UTC().Format(time.RFC3339)
 		writeStatus()
-		if sum.Pulled > 0 || sum.Pushed > 0 || sum.Deleted > 0 || len(sum.Conflicts) > 0 {
+		if sum.Pulled > 0 || sum.Pushed > 0 || sum.Deleted > 0 || sum.Merged > 0 || len(sum.Conflicts) > 0 {
 			logger.Info("synced",
 				"reason", reason,
 				"pulled", sum.Pulled,
 				"pushed", sum.Pushed,
 				"deleted", sum.Deleted,
+				"merged", sum.Merged,
 				"conflicts", len(sum.Conflicts),
 				"seq", sum.LastSeq,
 			)
@@ -266,20 +267,22 @@ func Run(ctx context.Context, cfg config.Config, opts Options) error {
 			if maxNotifiedSeq.Load() <= engine.LastSeq() {
 				continue
 			}
-			var conflicts []string
-			var pulled, deleted int
+			var pullRes kbsync.PullResult
 			err := withSyncLock(func() error {
 				if maxNotifiedSeq.Load() <= engine.LastSeq() {
 					return nil
 				}
 				var pullErr error
-				conflicts, pulled, deleted, pullErr = engine.PullRemote(ctx)
+				pullRes, pullErr = engine.PullRemoteDetailed(ctx)
 				if pullErr != nil {
 					return pullErr
 				}
-				if len(conflicts) > 0 {
-					if _, pushErr := engine.PushPaths(ctx, conflicts); pushErr != nil && ctx.Err() == nil {
-						logger.Warn("push conflict files failed", "err", pushErr)
+				toPush := make([]string, 0, len(pullRes.Conflicts)+len(pullRes.Merged))
+				toPush = append(toPush, pullRes.Conflicts...)
+				toPush = append(toPush, pullRes.Merged...)
+				if len(toPush) > 0 {
+					if _, pushErr := engine.PushPaths(ctx, toPush); pushErr != nil && ctx.Err() == nil {
+						logger.Warn("push conflict/merged files failed", "err", pushErr)
 					}
 				}
 				return nil
@@ -295,8 +298,14 @@ func Run(ctx context.Context, cfg config.Config, opts Options) error {
 			status.LastError = ""
 			status.LastSyncAt = time.Now().UTC().Format(time.RFC3339)
 			writeStatus()
-			if pulled > 0 || deleted > 0 || len(conflicts) > 0 {
-				logger.Info("pulled live change", "pulled", pulled, "deleted", deleted, "conflicts", len(conflicts), "seq", engine.LastSeq())
+			if pullRes.Pulled > 0 || pullRes.Deleted > 0 || len(pullRes.Merged) > 0 || len(pullRes.Conflicts) > 0 {
+				logger.Info("pulled live change",
+					"pulled", pullRes.Pulled,
+					"deleted", pullRes.Deleted,
+					"merged", len(pullRes.Merged),
+					"conflicts", len(pullRes.Conflicts),
+					"seq", engine.LastSeq(),
+				)
 			}
 
 		case batch, ok := <-watcher.Events():
@@ -324,11 +333,12 @@ func Run(ctx context.Context, cfg config.Config, opts Options) error {
 			status.LastError = ""
 			status.LastSyncAt = time.Now().UTC().Format(time.RFC3339)
 			writeStatus()
-			if sum.Pushed > 0 || sum.Deleted > 0 || sum.Pulled > 0 || len(sum.Conflicts) > 0 {
+			if sum.Pushed > 0 || sum.Deleted > 0 || sum.Pulled > 0 || sum.Merged > 0 || len(sum.Conflicts) > 0 {
 				logger.Info("pushed local change",
 					"pushed", sum.Pushed,
 					"deleted", sum.Deleted,
 					"pulled", sum.Pulled,
+					"merged", sum.Merged,
 					"conflicts", len(sum.Conflicts),
 					"seq", sum.LastSeq,
 				)

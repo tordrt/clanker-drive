@@ -155,6 +155,9 @@ const (
 	maxSkillResponseBytes  = 1 * 1024 * 1024  // 1 MiB
 )
 
+// ErrStreamLimitExceeded is returned by downloadStream when the response exceeds maxBytes.
+var ErrStreamLimitExceeded = errors.New("downloaded stream exceeds byte limit")
+
 // ValidateBaseURL enforces HTTPS for non-loopback hosts unless CLANKER_DRIVE_ALLOW_INSECURE_HTTP=1.
 func ValidateBaseURL(raw string) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
@@ -503,7 +506,7 @@ func (c *Client) downloadStream(ctx context.Context, endpoint string, query url.
 		return n, "", "", "", copyErr
 	}
 	if maxBytes > 0 && n > maxBytes {
-		return n, "", "", "", fmt.Errorf("downloaded stream exceeds %d byte limit", maxBytes)
+		return n, "", "", "", fmt.Errorf("%w (%d bytes)", ErrStreamLimitExceeded, maxBytes)
 	}
 	return n, strings.ToLower(strings.TrimSpace(resp.Header.Get("X-Clanker-Drive-SHA256"))), hex.EncodeToString(h.Sum(nil)), resp.Header.Get("Content-Type"), nil
 }

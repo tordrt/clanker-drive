@@ -23,13 +23,23 @@ type mockServer struct {
 	mu          gosync.Mutex
 	seq         int64
 	files       map[string]client.FileRecord
+	versions    map[string]map[int64]client.FileRecord
 	blobs       map[string][]byte
 	enableR2    bool
 	putHits     int
 	rawPutHits  int
 	commitHits  int
 	moveHits    int
+	historyHits int
 	ops         []string
+	onPut       func(ms *mockServer, path string, baseSeq *int64)
+}
+
+func (ms *mockServer) recordVersionLocked(rec client.FileRecord) {
+	if ms.versions[rec.Path] == nil {
+		ms.versions[rec.Path] = make(map[int64]client.FileRecord)
+	}
+	ms.versions[rec.Path][rec.Seq] = rec
 }
 
 func newMockServer() (*mockServer, *httptest.Server) {
@@ -39,6 +49,7 @@ func newMockServer() (*mockServer, *httptest.Server) {
 func newMockServerOpts(enableR2 bool) (*mockServer, *httptest.Server) {
 	ms := &mockServer{
 		files:    make(map[string]client.FileRecord),
+		versions: make(map[string]map[int64]client.FileRecord),
 		blobs:    make(map[string][]byte),
 		enableR2: enableR2,
 	}
@@ -93,6 +104,48 @@ func newMockServerOpts(enableR2 bool) (*mockServer, *httptest.Server) {
 				LatestSeq: ms.seq,
 				HasMore:   false,
 			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/history":
+			ms.historyHits++
+			p := r.URL.Query().Get("path")
+			rawSeq := r.URL.Query().Get("seq")
+			seqVal, err := strconv.ParseInt(rawSeq, 10, 64)
+			if err != nil {
+				w.WriteHeader(400)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "invalid_param", "message": "bad seq"}})
+				return
+			}
+			ver, ok := ms.versions[p][seqVal]
+			if !ok {
+				w.WriteHeader(404)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "not_found", "message": "version not found"}})
+				return
+			}
+			if r.URL.Query().Get("raw") == "1" {
+				if ver.Deleted {
+					w.WriteHeader(410)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "version_deleted", "message": "deleted"}})
+					return
+				}
+				var data []byte
+				if ver.IsR2() {
+					b, exists := ms.blobs[ver.Hash]
+					if !exists {
+						w.WriteHeader(404)
+						_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "blob_not_found", "message": "blob not found"}})
+						return
+					}
+					data = b
+				} else {
+					data = []byte(ver.Content)
+				}
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.Header().Set("X-Clanker-Drive-SHA256", ver.Hash)
+				w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+				_, _ = w.Write(data)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.HistoryResponse{Path: p, Version: &ver})
 
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/blob/"):
 			if !ms.enableR2 {
@@ -166,6 +219,7 @@ func newMockServerOpts(enableR2 bool) (*mockServer, *httptest.Server) {
 				},
 			}
 			ms.files[body.Path] = rec
+			ms.recordVersionLocked(rec)
 			_ = json.NewEncoder(w).Encode(rec)
 
 		case r.Method == http.MethodPut && r.URL.Path == "/v1/file/raw":
@@ -218,6 +272,7 @@ func newMockServerOpts(enableR2 bool) (*mockServer, *httptest.Server) {
 				},
 			}
 			ms.files[p] = rec
+			ms.recordVersionLocked(rec)
 			_ = json.NewEncoder(w).Encode(rec)
 
 		case r.Method == http.MethodPut && r.URL.Path == "/v1/file":
@@ -229,6 +284,9 @@ func newMockServerOpts(enableR2 bool) (*mockServer, *httptest.Server) {
 				Force   bool   `json:"force"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			if ms.onPut != nil {
+				ms.onPut(ms, body.Path, body.BaseSeq)
+			}
 			ms.ops = append(ms.ops, "PUT:"+body.Path)
 			h := SHA256Hex([]byte(body.Content))
 			existing, exists := ms.files[body.Path]
@@ -288,6 +346,7 @@ func newMockServerOpts(enableR2 bool) (*mockServer, *httptest.Server) {
 				Content: body.Content,
 			}
 			ms.files[body.Path] = rec
+			ms.recordVersionLocked(rec)
 			_ = json.NewEncoder(w).Encode(rec)
 
 		case r.Method == http.MethodDelete && r.URL.Path == "/v1/file":
@@ -1329,6 +1388,453 @@ func TestMoveDeferredPathConflictAndMidBatchPullSafety(t *testing.T) {
 		}
 		if ms.files["b-moved.md"].Deleted || ms.files["b-moved.md"].Content != "b-v1\n" {
 			t.Fatalf("local b-moved.md was lost: %+v", ms.files["b-moved.md"])
+		}
+	})
+}
+
+func TestPullSideCleanThreeWayMergeAndNoEchoLoop(t *testing.T) {
+	ms, srv := newMockServer()
+	defer srv.Close()
+
+	dir := t.TempDir()
+	stateDir := t.TempDir()
+	eng, err := NewEngine(client.New(srv.URL, "test-token"), dir, stateDir, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	base := "# Doc\n\nsection-a: v1\n\nshared middle\n\nsection-b: v1\n"
+	remote := "# Doc\n\nsection-a: from-remote\n\nshared middle\n\nsection-b: v1\n"
+	local := "# Doc\n\nsection-a: v1\n\nshared middle\n\nsection-b: from-local\n"
+	want := "# Doc\n\nsection-a: from-remote\n\nshared middle\n\nsection-b: from-local\n"
+
+	if err := os.WriteFile(filepath.Join(dir, "doc.md"), []byte(base), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.SyncAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remote edits section-a while local edits section-b.
+	ms.mu.Lock()
+	ms.seq++
+	remRec := client.FileRecord{
+		FileMeta: client.FileMeta{
+			Path: "doc.md",
+			Hash: SHA256Hex([]byte(remote)),
+			Size: int64(len(remote)),
+			Seq:  ms.seq,
+		},
+		Content: remote,
+	}
+	ms.files["doc.md"] = remRec
+	ms.recordVersionLocked(remRec)
+	ms.mu.Unlock()
+
+	if err := os.WriteFile(filepath.Join(dir, "doc.md"), []byte(local), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sum, err := eng.SyncAll(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sum.Conflicts) != 0 {
+		t.Fatalf("expected 0 conflicts on non-overlapping pull merge, got %v", sum.Conflicts)
+	}
+	if sum.Merged != 1 || sum.Pushed != 1 {
+		t.Fatalf("expected merged=1 pushed=1, got %+v", sum)
+	}
+
+	gotDisk, _ := os.ReadFile(filepath.Join(dir, "doc.md"))
+	if string(gotDisk) != want {
+		t.Fatalf("disk mismatch:\ngot:  %q\nwant: %q", string(gotDisk), want)
+	}
+	ms.mu.Lock()
+	gotSrv := ms.files["doc.md"].Content
+	putsAfterMerge := ms.putHits
+	ms.mu.Unlock()
+	if gotSrv != want {
+		t.Fatalf("server mismatch:\ngot:  %q\nwant: %q", gotSrv, want)
+	}
+
+	// Subsequent SyncAll must be a complete no-op (no echo loop).
+	sum2, err := eng.SyncAll(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms.mu.Lock()
+	putsAfterSecond := ms.putHits
+	ms.mu.Unlock()
+	if putsAfterSecond != putsAfterMerge || sum2.Pushed != 0 || sum2.Pulled != 0 {
+		t.Fatalf("echo loop detected: puts %d->%d, sum2=%+v", putsAfterMerge, putsAfterSecond, sum2)
+	}
+}
+
+func TestPushSide409CleanThreeWayMergeAndRetry(t *testing.T) {
+	ms, srv := newMockServer()
+	defer srv.Close()
+
+	dir := t.TempDir()
+	stateDir := t.TempDir()
+	eng, err := NewEngine(client.New(srv.URL, "test-token"), dir, stateDir, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.Now = func() time.Time { return time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC) }
+
+	base := "line1\nline2\nline3\nline4\nline5\nline6\nline7\n"
+	remote1 := "LINE1-R1\nline2\nline3\nline4\nline5\nline6\nline7\n"
+	remote2 := "LINE1-R1\nline2\nline3\nLINE4-R2\nline5\nline6\nline7\n"
+	local := "line1\nline2\nline3\nline4\nline5\nline6\nLINE7-LOCAL\n"
+	want := "LINE1-R1\nline2\nline3\nLINE4-R2\nline5\nline6\nLINE7-LOCAL\n"
+
+	_ = os.WriteFile(filepath.Join(dir, "doc.md"), []byte(base), 0o644)
+	if _, err := eng.SyncAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance server to remote1 without pulling on eng, so PushPaths hits 409.
+	ms.mu.Lock()
+	ms.seq++
+	r1Seq := ms.seq
+	r1 := client.FileRecord{
+		FileMeta: client.FileMeta{Path: "doc.md", Hash: SHA256Hex([]byte(remote1)), Size: int64(len(remote1)), Seq: r1Seq},
+		Content:  remote1,
+	}
+	ms.files["doc.md"] = r1
+	ms.recordVersionLocked(r1)
+
+	// Inject a second concurrent remote write right when eng tries to commit its first merged PUT (base_seq == r1Seq).
+	injected := false
+	ms.onPut = func(s *mockServer, p string, baseSeq *int64) {
+		if p == "doc.md" && baseSeq != nil && *baseSeq == r1Seq && !injected {
+			injected = true
+			s.seq++
+			r2 := client.FileRecord{
+				FileMeta: client.FileMeta{Path: "doc.md", Hash: SHA256Hex([]byte(remote2)), Size: int64(len(remote2)), Seq: s.seq},
+				Content:  remote2,
+			}
+			s.files["doc.md"] = r2
+			s.recordVersionLocked(r2)
+		}
+	}
+	ms.mu.Unlock()
+
+	_ = os.WriteFile(filepath.Join(dir, "doc.md"), []byte(local), 0o644)
+
+	sum, err := eng.PushPaths(context.Background(), []string{"doc.md"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sum.Conflicts) != 0 || sum.Merged != 1 || sum.Pushed != 1 {
+		t.Fatalf("expected clean retried push merge (conflicts=0 merged=1 pushed=1), got %+v", sum)
+	}
+	if !injected {
+		t.Fatalf("expected concurrent write hook to fire during merge retry")
+	}
+
+	gotDisk, _ := os.ReadFile(filepath.Join(dir, "doc.md"))
+	if string(gotDisk) != want {
+		t.Fatalf("disk mismatch:\ngot:  %q\nwant: %q", string(gotDisk), want)
+	}
+	ms.mu.Lock()
+	gotSrv := ms.files["doc.md"].Content
+	histHits := ms.historyHits
+	putsAfter := ms.putHits
+	ms.mu.Unlock()
+	if gotSrv != want {
+		t.Fatalf("server mismatch:\ngot:  %q\nwant: %q", gotSrv, want)
+	}
+	if histHits != 1 {
+		t.Fatalf("expected ancestor to be fetched once and cached across retries, got %d history hits", histHits)
+	}
+
+	// No echo loop on subsequent PushAll / SyncAll.
+	if _, err := eng.SyncAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ms.mu.Lock()
+	putsAfterSync := ms.putHits
+	ms.mu.Unlock()
+	if putsAfterSync != putsAfter {
+		t.Fatalf("echo loop after push merge: puts %d -> %d", putsAfter, putsAfterSync)
+	}
+}
+
+func TestThreeWayMergeFallbacks(t *testing.T) {
+	t.Run("pruned ancestor falls back to conflict copy", func(t *testing.T) {
+		ms, srv := newMockServer()
+		defer srv.Close()
+
+		dir, stateDir := t.TempDir(), t.TempDir()
+		eng, err := NewEngine(client.New(srv.URL, "test-token"), dir, stateDir, "laptop")
+		if err != nil {
+			t.Fatal(err)
+		}
+		eng.Now = func() time.Time { return time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC) }
+
+		base := "a\nb\nc\n"
+		_ = os.WriteFile(filepath.Join(dir, "doc.md"), []byte(base), 0o644)
+		if _, err := eng.SyncAll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		// Prune ancestor version on server, then make non-overlapping edits on both sides.
+		ms.mu.Lock()
+		delete(ms.versions, "doc.md")
+		ms.seq++
+		remote := "A\nb\nc\n"
+		ms.files["doc.md"] = client.FileRecord{
+			FileMeta: client.FileMeta{Path: "doc.md", Hash: SHA256Hex([]byte(remote)), Size: int64(len(remote)), Seq: ms.seq},
+			Content:  remote,
+		}
+		ms.mu.Unlock()
+		_ = os.WriteFile(filepath.Join(dir, "doc.md"), []byte("a\nb\nC\n"), 0o644)
+
+		sum, err := eng.SyncAll(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sum.Conflicts) != 1 || sum.Merged != 0 {
+			t.Fatalf("expected 1 conflict fallback when ancestor pruned, got %+v", sum)
+		}
+	})
+
+	t.Run("R2-offloaded ancestor merges cleanly", func(t *testing.T) {
+		ms, srv := newMockServer()
+		defer srv.Close()
+
+		dir, stateDir := t.TempDir(), t.TempDir()
+		eng, err := NewEngine(client.New(srv.URL, "test-token"), dir, stateDir, "laptop")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		base := "top\nmid\nbottom\n"
+		_ = os.WriteFile(filepath.Join(dir, "doc.md"), []byte(base), 0o644)
+		if _, err := eng.SyncAll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate ancestor version offloaded to R2.
+		ms.mu.Lock()
+		baseSeq := eng.Manifest.Files["doc.md"].Seq
+		baseHash := SHA256Hex([]byte(base))
+		ms.blobs[baseHash] = []byte(base)
+		ms.versions["doc.md"][baseSeq] = client.FileRecord{
+			FileMeta: client.FileMeta{
+				Path: "doc.md", Hash: baseHash, Size: int64(len(base)), Seq: baseSeq,
+				Storage: "r2", BlobKey: "blobs/" + baseHash,
+			},
+		}
+		ms.seq++
+		remote := "TOP\nmid\nbottom\n"
+		remRec := client.FileRecord{
+			FileMeta: client.FileMeta{Path: "doc.md", Hash: SHA256Hex([]byte(remote)), Size: int64(len(remote)), Seq: ms.seq},
+			Content:  remote,
+		}
+		ms.files["doc.md"] = remRec
+		ms.recordVersionLocked(remRec)
+		ms.mu.Unlock()
+
+		_ = os.WriteFile(filepath.Join(dir, "doc.md"), []byte("top\nmid\nBOTTOM\n"), 0o644)
+		sum, err := eng.SyncAll(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sum.Conflicts) != 0 || sum.Merged != 1 {
+			t.Fatalf("expected clean merge with R2-offloaded ancestor, got %+v", sum)
+		}
+		got, _ := os.ReadFile(filepath.Join(dir, "doc.md"))
+		if string(got) != "TOP\nmid\nBOTTOM\n" {
+			t.Fatalf("unexpected merged content: %q", string(got))
+		}
+	})
+
+	t.Run("concurrent create (base_seq=0) and binary files skip history fetch", func(t *testing.T) {
+		ms, srv := newMockServer()
+		defer srv.Close()
+
+		dir, stateDir := t.TempDir(), t.TempDir()
+		eng, err := NewEngine(client.New(srv.URL, "test-token"), dir, stateDir, "laptop")
+		if err != nil {
+			t.Fatal(err)
+		}
+		eng.Now = func() time.Time { return time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC) }
+
+		// Both sides independently create new.md (base_seq=0).
+		ms.mu.Lock()
+		ms.seq++
+		ms.files["new.md"] = client.FileRecord{
+			FileMeta: client.FileMeta{Path: "new.md", Hash: SHA256Hex([]byte("remote\n")), Size: 7, Seq: ms.seq},
+			Content:  "remote\n",
+		}
+		ms.mu.Unlock()
+		_ = os.WriteFile(filepath.Join(dir, "new.md"), []byte("local\n"), 0o644)
+
+		sum, err := eng.PushPaths(context.Background(), []string{"new.md"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sum.Conflicts) != 1 || sum.Merged != 0 {
+			t.Fatalf("expected conflict on base_seq=0 concurrent create, got %+v", sum)
+		}
+
+		// Binary file conflict also skips /v1/history.
+		binV1 := []byte{0x89, 'P', 'N', 'G', 0x00, 0xff, 0x01}
+		binRemote := []byte{0x89, 'P', 'N', 'G', 0x00, 0xff, 0x02}
+		binLocal := []byte{0x89, 'P', 'N', 'G', 0x00, 0xff, 0x03}
+		_ = os.WriteFile(filepath.Join(dir, "pic.png"), binV1, 0o644)
+		if _, err := eng.SyncAll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		ms.mu.Lock()
+		remHash := SHA256Hex(binRemote)
+		ms.blobs[remHash] = binRemote
+		ms.seq++
+		ms.files["pic.png"] = client.FileRecord{
+			FileMeta: client.FileMeta{
+				Path: "pic.png", Hash: remHash, Size: int64(len(binRemote)), Seq: ms.seq,
+				Storage: "r2", ContentType: "image/png", BlobKey: "blobs/" + remHash,
+			},
+		}
+		ms.mu.Unlock()
+		_ = os.WriteFile(filepath.Join(dir, "pic.png"), binLocal, 0o644)
+		sumBin, err := eng.SyncAll(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sumBin.Conflicts) != 1 || sumBin.Merged != 0 {
+			t.Fatalf("expected binary conflict fallback, got %+v", sumBin)
+		}
+
+		ms.mu.Lock()
+		hits := ms.historyHits
+		ms.mu.Unlock()
+		if hits != 0 {
+			t.Fatalf("expected 0 /v1/history fetches for base_seq=0 and binary files, got %d", hits)
+		}
+	})
+
+	t.Run("concurrent local edit during tryPushMerge RTT does not clobber remote", func(t *testing.T) {
+		ms, srv := newMockServer()
+		defer srv.Close()
+
+		dir, stateDir := t.TempDir(), t.TempDir()
+		eng, err := NewEngine(client.New(srv.URL, "test-token"), dir, stateDir, "laptop")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		base := "top\nmid1\nmid2\nmid3\nbottom\n"
+		remote := "TOP-REMOTE\nmid1\nmid2\nmid3\nbottom\n"
+		local1 := "top\nmid1\nmid2\nmid3\nBOTTOM-L1\n"
+		local2 := "top\nmid1\nmid2\nmid3\nBOTTOM-L2\n"
+		wantFinal := "TOP-REMOTE\nmid1\nmid2\nmid3\nBOTTOM-L2\n"
+
+		_ = os.WriteFile(filepath.Join(dir, "doc.md"), []byte(base), 0o644)
+		if _, err := eng.SyncAll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		ms.mu.Lock()
+		ms.seq++
+		r1Seq := ms.seq
+		remRec := client.FileRecord{
+			FileMeta: client.FileMeta{Path: "doc.md", Hash: SHA256Hex([]byte(remote)), Size: int64(len(remote)), Seq: r1Seq},
+			Content:  remote,
+		}
+		ms.files["doc.md"] = remRec
+		ms.recordVersionLocked(remRec)
+		// Simulate user saving local2 while the merged PUT (base_seq == r1Seq) is in flight.
+		ms.onPut = func(_ *mockServer, p string, baseSeq *int64) {
+			if p == "doc.md" && baseSeq != nil && *baseSeq == r1Seq {
+				_ = os.WriteFile(filepath.Join(dir, "doc.md"), []byte(local2), 0o644)
+			}
+		}
+		ms.mu.Unlock()
+
+		_ = os.WriteFile(filepath.Join(dir, "doc.md"), []byte(local1), 0o644)
+		if _, err := eng.PushPaths(context.Background(), []string{"doc.md"}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Local disk must still have local2 (never overwritten mid-flight).
+		gotMid, _ := os.ReadFile(filepath.Join(dir, "doc.md"))
+		if string(gotMid) != local2 {
+			t.Fatalf("expected disk to retain mid-flight local2, got %q", string(gotMid))
+		}
+
+		// Next push MUST NOT clobber TOP-REMOTE: it must detect the conflict against resp2
+		// and preserve both TOP-REMOTE and BOTTOM-L2 (via conflict copy or merge).
+		sum2, err := eng.PushPaths(context.Background(), []string{"doc.md"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ms.mu.Lock()
+		srvFinal := ms.files["doc.md"].Content
+		ms.mu.Unlock()
+		if !strings.Contains(srvFinal, "TOP-REMOTE") {
+			t.Fatalf("remote edit TOP-REMOTE was silently clobbered! server=%q sum2=%+v", srvFinal, sum2)
+		}
+		if len(sum2.Conflicts) == 0 && srvFinal != wantFinal {
+			t.Fatalf("unexpected final server content: got %q want %q", srvFinal, wantFinal)
+		}
+	})
+
+	t.Run("remote delete during tryPushMerge retry resurrects cleanly", func(t *testing.T) {
+		ms, srv := newMockServer()
+		defer srv.Close()
+
+		dir, stateDir := t.TempDir(), t.TempDir()
+		eng, err := NewEngine(client.New(srv.URL, "test-token"), dir, stateDir, "laptop")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		base := "top\nmid\nbottom\n"
+		remote := "TOP\nmid\nbottom\n"
+		local := "top\nmid\nBOTTOM\n"
+
+		_ = os.WriteFile(filepath.Join(dir, "doc.md"), []byte(base), 0o644)
+		if _, err := eng.SyncAll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		ms.mu.Lock()
+		ms.seq++
+		r1Seq := ms.seq
+		remRec := client.FileRecord{
+			FileMeta: client.FileMeta{Path: "doc.md", Hash: SHA256Hex([]byte(remote)), Size: int64(len(remote)), Seq: r1Seq},
+			Content:  remote,
+		}
+		ms.files["doc.md"] = remRec
+		ms.recordVersionLocked(remRec)
+		// Delete file on server right when merged PUT (base_seq == r1Seq) arrives.
+		ms.onPut = func(s *mockServer, p string, baseSeq *int64) {
+			if p == "doc.md" && baseSeq != nil && *baseSeq == r1Seq {
+				s.seq++
+				s.files["doc.md"] = client.FileRecord{
+					FileMeta: client.FileMeta{Path: "doc.md", Seq: s.seq, Deleted: true},
+				}
+			}
+		}
+		ms.mu.Unlock()
+
+		_ = os.WriteFile(filepath.Join(dir, "doc.md"), []byte(local), 0o644)
+		sum, err := eng.PushPaths(context.Background(), []string{"doc.md"})
+		if err != nil {
+			t.Fatalf("expected clean resurrection on delete during merge retry, got err: %v", err)
+		}
+		if sum.Pushed != 1 {
+			t.Fatalf("expected pushed=1 after resurrection, got %+v", sum)
+		}
+		ms.mu.Lock()
+		gotSrv := ms.files["doc.md"]
+		ms.mu.Unlock()
+		if gotSrv.Deleted || gotSrv.Content != local {
+			t.Fatalf("expected server to resurrect local content %q, got %+v", local, gotSrv)
 		}
 	})
 }

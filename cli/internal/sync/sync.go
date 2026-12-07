@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -25,9 +26,19 @@ type Summary struct {
 	Pulled    int               `json:"pulled"`
 	Pushed    int               `json:"pushed"`
 	Deleted   int               `json:"deleted"`
+	Merged    int               `json:"merged,omitempty"`
 	Conflicts []string          `json:"conflicts,omitempty"`
 	Skipped   map[string]string `json:"skipped,omitempty"`
 	LastSeq   int64             `json:"last_seq"`
+}
+
+// PullResult describes the outcome of PullRemoteDetailed, including paths that
+// were cleanly 3-way merged locally and need to be pushed back to the server.
+type PullResult struct {
+	Conflicts []string
+	Merged    []string
+	Pulled    int
+	Deleted   int
 }
 
 type Engine struct {
@@ -483,13 +494,14 @@ func readLocalStateKnown(root *os.Root, normRel, knownActualRel string) (localFi
 // or use SyncAllLocked.
 func (e *Engine) SyncAll(ctx context.Context) (Summary, error) {
 	var sum Summary
-	createdConflicts, pullCount, delCount, err := e.PullRemote(ctx)
+	pullRes, err := e.PullRemoteDetailed(ctx)
 	if err != nil {
 		return sum, err
 	}
-	sum.Pulled += pullCount
-	sum.Deleted += delCount
-	sum.Conflicts = append(sum.Conflicts, createdConflicts...)
+	sum.Pulled += pullRes.Pulled
+	sum.Deleted += pullRes.Deleted
+	sum.Merged += len(pullRes.Merged)
+	sum.Conflicts = append(sum.Conflicts, pullRes.Conflicts...)
 
 	pushSum, err := e.PushAll(ctx)
 	if err != nil {
@@ -498,6 +510,7 @@ func (e *Engine) SyncAll(ctx context.Context) (Summary, error) {
 	sum.Pushed += pushSum.Pushed
 	sum.Deleted += pushSum.Deleted
 	sum.Pulled += pushSum.Pulled
+	sum.Merged += pushSum.Merged
 	sum.Conflicts = append(sum.Conflicts, pushSum.Conflicts...)
 	sum.LastSeq = e.Manifest.LastSeq
 	if len(e.Skipped) > 0 {
@@ -528,27 +541,39 @@ func (e *Engine) SyncAllLocked(ctx context.Context) (Summary, error) {
 // PullRemote fetches all remote changes with seq > LastSeq in byte-paginated chunks
 // and reconciles them against local disk without blindly overwriting dirty files.
 func (e *Engine) PullRemote(ctx context.Context) (createdConflicts []string, pulled int, deleted int, err error) {
+	res, err := e.PullRemoteDetailed(ctx)
+	return res.Conflicts, res.Pulled, res.Deleted, err
+}
+
+// PullRemoteDetailed is like PullRemote but also returns paths that were cleanly
+// 3-way merged locally so callers (such as the daemon's wsWake handler) can push
+// the merged result back to the server immediately.
+func (e *Engine) PullRemoteDetailed(ctx context.Context) (PullResult, error) {
+	var res PullResult
 	root, err := e.openRoot()
 	if err != nil {
-		return nil, 0, 0, err
+		return res, err
 	}
 	defer root.Close()
 
 	ignore := LoadIgnoreFileRoot(root)
 
 	applyOne := func(ch client.FileRecord, advanceSeq bool) error {
-		cPath, didPull, didDel, err := e.applyRemoteChange(ctx, root, ch, ignore)
+		cPath, mergedPath, didPull, didDel, err := e.applyRemoteChange(ctx, root, ch, ignore)
 		if err != nil {
 			return err
 		}
 		if cPath != "" {
-			createdConflicts = append(createdConflicts, cPath)
+			res.Conflicts = append(res.Conflicts, cPath)
+		}
+		if mergedPath != "" {
+			res.Merged = append(res.Merged, mergedPath)
 		}
 		if didPull {
-			pulled++
+			res.Pulled++
 		}
 		if didDel {
-			deleted++
+			res.Deleted++
 		}
 		if advanceSeq && ch.Seq > e.Manifest.LastSeq {
 			e.Manifest.LastSeq = ch.Seq
@@ -559,7 +584,7 @@ func (e *Engine) PullRemote(ctx context.Context) (createdConflicts []string, pul
 	for {
 		resp, err := e.Client.GetChanges(ctx, e.Manifest.LastSeq, 100, 4*1024*1024)
 		if err != nil {
-			return createdConflicts, pulled, deleted, err
+			return res, err
 		}
 
 		// Apply `.clankerignore` changes first in the batch and reload rules so subsequent
@@ -571,7 +596,7 @@ func (e *Engine) PullRemote(ctx context.Context) (createdConflicts []string, pul
 			if normPath, pathErr := NormalizeRelPath(ch.Path); pathErr == nil &&
 				strings.EqualFold(normPath, IgnoreFileName) {
 				if err := applyOne(ch, false); err != nil {
-					return createdConflicts, pulled, deleted, err
+					return res, err
 				}
 				ignore = LoadIgnoreFileRoot(root)
 				appliedIdx[i] = struct{}{}
@@ -586,7 +611,7 @@ func (e *Engine) PullRemote(ctx context.Context) (createdConflicts []string, pul
 				continue
 			}
 			if err := applyOne(ch, true); err != nil {
-				return createdConflicts, pulled, deleted, err
+				return res, err
 			}
 		}
 		if maxPass1Seq > e.Manifest.LastSeq {
@@ -598,16 +623,16 @@ func (e *Engine) PullRemote(ctx context.Context) (createdConflicts []string, pul
 				e.Manifest.LastSeq = resp.LatestSeq
 			}
 			if err := e.saveManifest(); err != nil {
-				return createdConflicts, pulled, deleted, err
+				return res, err
 			}
 			break
 		}
 
 		if err := e.saveManifest(); err != nil {
-			return createdConflicts, pulled, deleted, err
+			return res, err
 		}
 	}
-	return createdConflicts, pulled, deleted, nil
+	return res, nil
 }
 
 func (e *Engine) writeRemoteRecord(ctx context.Context, root *os.Root, normPath string, rec client.FileRecord) (string, error) {
@@ -653,7 +678,91 @@ func (e *Engine) writeRemoteRecord(ctx context.Context, root *os.Root, normPath 
 	return actualHash, nil
 }
 
-func (e *Engine) applyRemoteChange(ctx context.Context, root *os.Root, ch client.FileRecord, ignore *IgnoreMatcher) (conflictPath string, pulled bool, deleted bool, err error) {
+const maxMergeRetries = 3
+
+func isMergeFallbackDownloadErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, client.ErrStreamLimitExceeded) {
+		return true
+	}
+	var apiErr *client.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.Status {
+		case 404, 410, 413, 503:
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) fetchAncestorBytes(ctx context.Context, normPath string, baseSeq int64, expectedHash string) (data []byte, available bool, err error) {
+	if baseSeq <= 0 {
+		return nil, false, nil
+	}
+	var buf bytes.Buffer
+	_, hdrHash, actualHash, _, dlErr := e.Client.DownloadFileRaw(ctx, normPath, &baseSeq, &buf, MaxMergeBytes)
+	if dlErr != nil {
+		if isMergeFallbackDownloadErr(dlErr) {
+			return nil, false, nil
+		}
+		return nil, false, dlErr
+	}
+	if expectedHash != "" && !strings.EqualFold(actualHash, expectedHash) {
+		return nil, false, nil
+	}
+	if hdrHash != "" && !strings.EqualFold(actualHash, hdrHash) {
+		return nil, false, nil
+	}
+	b := buf.Bytes()
+	if !isMergeableText(b) {
+		return nil, false, nil
+	}
+	return b, true, nil
+}
+
+func (e *Engine) fetchRemoteMergeBytes(ctx context.Context, normPath string, rec client.FileRecord) (data []byte, available bool, err error) {
+	if rec.Deleted || rec.Size > MaxMergeBytes {
+		return nil, false, nil
+	}
+	if !rec.IsR2() {
+		b := []byte(rec.Content)
+		if rec.Hash != "" && !strings.EqualFold(SHA256Hex(b), rec.Hash) {
+			return nil, false, fmt.Errorf("server content hash mismatch for %q", normPath)
+		}
+		if !isMergeableText(b) {
+			return nil, false, nil
+		}
+		return b, true, nil
+	}
+	if rec.Hash == "" {
+		return nil, false, nil
+	}
+	var buf bytes.Buffer
+	_, actualHash, dlErr := e.Client.DownloadBlob(ctx, rec.Hash, &buf, MaxMergeBytes)
+	if dlErr != nil {
+		if isMergeFallbackDownloadErr(dlErr) {
+			return nil, false, nil
+		}
+		return nil, false, dlErr
+	}
+	if !strings.EqualFold(actualHash, rec.Hash) {
+		return nil, false, fmt.Errorf("blob hash mismatch for %q: expected %s, got %s", normPath, rec.Hash, actualHash)
+	}
+	b := buf.Bytes()
+	if !isMergeableText(b) {
+		return nil, false, nil
+	}
+	return b, true, nil
+}
+
+func localStillMatchesHash(root *os.Root, normPath string, local localFileState) bool {
+	cur, err := readLocalStateKnown(root, normPath, local.actualRel)
+	return err == nil && cur.exists && cur.isRegular && !cur.isSymlink && cur.hash == local.hash
+}
+
+func (e *Engine) applyRemoteChange(ctx context.Context, root *os.Root, ch client.FileRecord, ignore *IgnoreMatcher) (conflictPath string, mergedPath string, pulled bool, deleted bool, err error) {
 	// Validate remote path before touching the local filesystem (blocks path traversal
 	// and OS-unrepresentable names without stalling LastSeq).
 	normPath, pathErr := NormalizeRelPath(ch.Path)
@@ -661,10 +770,10 @@ func (e *Engine) applyRemoteChange(ctx context.Context, root *os.Root, ch client
 		if ch.Deleted {
 			delete(e.Manifest.Files, norm.NFC.String(ch.Path))
 			delete(e.Skipped, ch.Path)
-			return "", false, false, nil
+			return "", "", false, false, nil
 		}
 		e.Skipped[ch.Path] = "invalid-remote-path: " + pathErr.Error()
-		return "", false, false, nil
+		return "", "", false, false, nil
 	}
 
 	// Respect `.clankerignore` on pull so remote updates/deletes never overwrite, remove,
@@ -673,13 +782,13 @@ func (e *Engine) applyRemoteChange(ctx context.Context, root *os.Root, ch client
 		if ch.Deleted {
 			delete(e.Manifest.Files, normPath)
 		}
-		return "", false, false, nil
+		return "", "", false, false, nil
 	}
 
 	if !ch.Deleted && !ch.IsR2() {
 		actualHash := SHA256Hex([]byte(ch.Content))
 		if ch.Hash != "" && actualHash != ch.Hash {
-			return "", false, false, fmt.Errorf("server content hash mismatch for %q", normPath)
+			return "", "", false, false, fmt.Errorf("server content hash mismatch for %q", normPath)
 		}
 		if ch.Hash == "" {
 			ch.Hash = actualHash
@@ -688,7 +797,7 @@ func (e *Engine) applyRemoteChange(ctx context.Context, root *os.Root, ch client
 
 	local, err := readLocalStateRoot(root, normPath)
 	if err != nil {
-		return "", false, false, err
+		return "", "", false, false, err
 	}
 
 	entry, tracked := e.Manifest.Files[normPath]
@@ -699,44 +808,44 @@ func (e *Engine) applyRemoteChange(ctx context.Context, root *os.Root, ch client
 			// Either already absent or disk has a differently-cased file — never delete it.
 			delete(e.Manifest.Files, normPath)
 			delete(e.Manifest.Conflicts, normPath)
-			return "", false, false, nil
+			return "", "", false, false, nil
 		}
 		if local.isSymlink || !local.isRegular || local.tooLarge {
 			delete(e.Manifest.Files, normPath)
 			delete(e.Manifest.Conflicts, normPath)
 			e.Skipped[normPath] = "non-regular-or-symlink"
-			return "", false, false, nil
+			return "", "", false, false, nil
 		}
 		if tracked && local.hash == entry.Hash {
 			// Local is clean: safe to remove.
 			if err := root.Remove(local.actualRel); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return "", false, false, err
+				return "", "", false, false, err
 			}
 			pruneEmptyParentsRoot(root, local.actualRel)
 			delete(e.Manifest.Files, normPath)
 			delete(e.Manifest.Conflicts, normPath)
-			return "", false, true, nil
+			return "", "", false, true, nil
 		}
 		// Local file is dirty or untracked (local edit vs remote delete):
 		// Preserve local file by untracking it so next push resurrects with base_seq=0.
 		delete(e.Manifest.Files, normPath)
-		return "", false, false, nil
+		return "", "", false, false, nil
 	}
 
 	// Remote live file
 	if local.exists && (local.isSymlink || !local.isRegular) {
 		e.Skipped[normPath] = "non-regular-or-symlink"
-		return "", false, false, nil
+		return "", "", false, false, nil
 	}
 	if local.exists && local.tooLarge {
 		e.Skipped[normPath] = fmt.Sprintf("too-large (%d bytes > %d)", local.size, MaxFileBytes)
-		return "", false, false, nil
+		return "", "", false, false, nil
 	}
 
 	if local.exists && local.exactCase && local.hash == ch.Hash {
 		// Already identical on disk with exact case (0 bytes downloaded for R2!).
 		e.recordManifestEntry(root, normPath, ch.Seq, ch.Hash)
-		return "", false, false, nil
+		return "", "", false, false, nil
 	}
 
 	// Same content on a case-insensitive filesystem with different on-disk case:
@@ -745,40 +854,72 @@ func (e *Engine) applyRemoteChange(ctx context.Context, root *os.Root, ch client
 		if ch.IsR2() {
 			tmpSuffix, rErr := randomHex(8)
 			if rErr != nil {
-				return "", false, false, rErr
+				return "", "", false, false, rErr
 			}
 			stageRel := ".cd-tmp-case-" + tmpSuffix
 			if err := copyFileAtomicRoot(root, local.actualRel, stageRel); err != nil {
-				return "", false, false, err
+				return "", "", false, false, err
 			}
 			defer func() { _ = root.Remove(stageRel) }()
 			if err := root.Remove(local.actualRel); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return "", false, false, err
+				return "", "", false, false, err
 			}
 			pruneEmptyParentsRoot(root, local.actualRel)
 			if err := copyFileAtomicRoot(root, stageRel, normPath); err != nil {
-				return "", false, false, err
+				return "", "", false, false, err
 			}
 		} else {
 			if err := root.Remove(local.actualRel); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return "", false, false, err
+				return "", "", false, false, err
 			}
 			pruneEmptyParentsRoot(root, local.actualRel)
 			if err := writeAtomicRoot(root, normPath, []byte(ch.Content)); err != nil {
-				return "", false, false, err
+				return "", "", false, false, err
 			}
 		}
 		e.recordManifestEntry(root, normPath, ch.Seq, ch.Hash)
-		return "", true, false, nil
+		return "", "", true, false, nil
 	}
 
 	if !local.exists || (local.exactCase && tracked && local.hash == entry.Hash) {
 		// Local is absent OR local is clean and matches manifest -> safe to apply remote.
 		if _, err := e.writeRemoteRecord(ctx, root, normPath, ch); err != nil {
-			return "", false, false, err
+			return "", "", false, false, err
 		}
 		e.recordManifestEntry(root, normPath, ch.Seq, ch.Hash)
-		return "", true, false, nil
+		return "", "", true, false, nil
+	}
+
+	// Attempt automatic strict non-overlapping 3-way merge when we have a common ancestor.
+	if tracked && entry.Seq > 0 && local.exactCase && local.isUTF8 && local.size <= MaxMergeBytes &&
+		ch.Size <= MaxMergeBytes && isMergeableText(local.bytes) {
+		ancestor, okAnc, ancErr := e.fetchAncestorBytes(ctx, normPath, entry.Seq, entry.Hash)
+		if ancErr != nil {
+			return "", "", false, false, ancErr
+		}
+		if okAnc {
+			remoteBytes, okRem, remErr := e.fetchRemoteMergeBytes(ctx, normPath, ch)
+			if remErr != nil {
+				return "", "", false, false, remErr
+			}
+			if okRem {
+				if merged, okMerge := Merge3(ancestor, local.bytes, remoteBytes); okMerge {
+					if localStillMatchesHash(root, normPath, local) {
+						if err := writeAtomicRoot(root, normPath, merged); err != nil {
+							return "", "", false, false, err
+						}
+						mergedHash := SHA256Hex(merged)
+						if strings.EqualFold(mergedHash, ch.Hash) {
+							e.recordManifestEntry(root, normPath, ch.Seq, ch.Hash)
+							return "", "", true, false, nil
+						}
+						// Leave stat-cache empty so the subsequent PushAll/PushPaths uploads merged.
+						e.Manifest.Files[normPath] = ManifestEntry{Seq: ch.Seq, Hash: ch.Hash}
+						return "", normPath, true, false, nil
+					}
+				}
+			}
+		}
 	}
 
 	// Local is dirty, untracked, or case-colliding AND differs from remote -> Conflict!
@@ -786,22 +927,22 @@ func (e *Engine) applyRemoteChange(ctx context.Context, root *os.Root, ch client
 	cPath := ConflictPath(normPath, e.Device, now, local.hash)
 	if _, statErr := root.Lstat(cPath); statErr != nil {
 		if !errors.Is(statErr, os.ErrNotExist) {
-			return "", false, false, statErr
+			return "", "", false, false, statErr
 		}
 		if err := copyFileAtomicRoot(root, local.actualRel, cPath); err != nil {
-			return "", false, false, err
+			return "", "", false, false, err
 		}
 	}
 	// On case-insensitive filesystems, remove old-cased file and emptied old-cased
 	// parent dirs before writing normPath so the path adopts normPath's exact casing.
 	if local.exists && !local.exactCase {
 		if err := root.Remove(local.actualRel); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", false, false, err
+			return "", "", false, false, err
 		}
 		pruneEmptyParentsRoot(root, local.actualRel)
 	}
 	if _, err := e.writeRemoteRecord(ctx, root, normPath, ch); err != nil {
-		return "", false, false, err
+		return "", "", false, false, err
 	}
 	e.recordManifestEntry(root, normPath, ch.Seq, ch.Hash)
 	reason := "pull-dirty"
@@ -822,7 +963,7 @@ func (e *Engine) applyRemoteChange(ctx context.Context, root *os.Root, ch client
 		BaseSeq:       baseSeq,
 		Reason:        reason,
 	})
-	return cPath, true, false, nil
+	return cPath, "", true, false, nil
 }
 
 // handleCaseOnlyRenames detects pairs where a manifest-tracked path disappeared at exact
@@ -865,15 +1006,19 @@ func (e *Engine) handleCaseOnlyRenames(
 			if errors.As(moveErr, &apiErr) && apiErr.Status == 409 {
 				// Remote edited oldPath before our local case-only rename: pull remote
 				// state first so we never silently overwrite the concurrent remote edit.
-				conflicts, pulled, del, pullErr := e.PullRemote(ctx)
+				pullRes, pullErr := e.PullRemoteDetailed(ctx)
 				if pullErr != nil {
 					return nil, pullErr
 				}
-				sum.Conflicts = append(sum.Conflicts, conflicts...)
-				sum.Pulled += pulled
-				sum.Deleted += del
-				for _, c := range conflicts {
+				sum.Conflicts = append(sum.Conflicts, pullRes.Conflicts...)
+				sum.Pulled += pullRes.Pulled
+				sum.Deleted += pullRes.Deleted
+				sum.Merged += len(pullRes.Merged)
+				for _, c := range pullRes.Conflicts {
 					_ = e.pushOne(ctx, root, c, "", sum)
+				}
+				for _, mp := range pullRes.Merged {
+					_ = e.pushOne(ctx, root, mp, "", sum)
 				}
 				delete(delByLower, lower)
 				handledOld[oldPath] = struct{}{}
@@ -1275,15 +1420,21 @@ func (e *Engine) executeContentMoves(
 		}
 
 		if apiErr.Status == 409 && apiErr.Code == "conflict" {
-			conflicts, pulled, del, pullErr := e.PullRemote(ctx)
+			pullRes, pullErr := e.PullRemoteDetailed(ctx)
 			if pullErr != nil {
 				return false, pullErr
 			}
-			sum.Conflicts = append(sum.Conflicts, conflicts...)
-			sum.Pulled += pulled
-			sum.Deleted += del
-			for _, c := range conflicts {
+			sum.Conflicts = append(sum.Conflicts, pullRes.Conflicts...)
+			sum.Pulled += pullRes.Pulled
+			sum.Deleted += pullRes.Deleted
+			sum.Merged += len(pullRes.Merged)
+			for _, c := range pullRes.Conflicts {
 				if err := e.pushOne(ctx, root, c, "", sum); err != nil {
+					return false, err
+				}
+			}
+			for _, mp := range pullRes.Merged {
+				if err := e.pushOne(ctx, root, mp, "", sum); err != nil {
 					return false, err
 				}
 			}
@@ -1627,19 +1778,23 @@ func (e *Engine) deleteOne(ctx context.Context, normPath string, sum *Summary) e
 		var apiErr *client.APIError
 		if errors.As(err, &apiErr) && apiErr.Status == 409 {
 			// Remote changed after our last pull; pull to restore newer remote state.
-			conflicts, pulled, del, pullErr := e.PullRemote(ctx)
+			pullRes, pullErr := e.PullRemoteDetailed(ctx)
 			if pullErr != nil {
 				return pullErr
 			}
-			sum.Conflicts = append(sum.Conflicts, conflicts...)
-			sum.Pulled += pulled
-			sum.Deleted += del
-			if len(conflicts) > 0 {
+			sum.Conflicts = append(sum.Conflicts, pullRes.Conflicts...)
+			sum.Pulled += pullRes.Pulled
+			sum.Deleted += pullRes.Deleted
+			sum.Merged += len(pullRes.Merged)
+			if len(pullRes.Conflicts) > 0 || len(pullRes.Merged) > 0 {
 				root, rErr := e.openRoot()
 				if rErr == nil {
 					defer root.Close()
-					for _, c := range conflicts {
+					for _, c := range pullRes.Conflicts {
 						_ = e.pushOne(ctx, root, c, "", sum)
+					}
+					for _, mp := range pullRes.Merged {
+						_ = e.pushOne(ctx, root, mp, "", sum)
 					}
 				}
 			}
@@ -1734,6 +1889,107 @@ func (e *Engine) fallbackNoR2Upload(ctx context.Context, root *os.Root, normPath
 	return client.FileRecord{}, true, nil
 }
 
+// tryPushMerge attempts a strict non-overlapping 3-way merge after a push-side
+// 409 conflict, retrying up to maxMergeRetries if another remote write lands
+// during the merge. It returns resolved=true only if the merged content was
+// accepted by the server (or converged to remote) and local state/manifest were
+// updated; otherwise it returns the latest remote record so the caller can fall
+// back to the lossless .conflict-* flow.
+func (e *Engine) tryPushMerge(
+	ctx context.Context,
+	root *os.Root,
+	normPath string,
+	local localFileState,
+	entry ManifestEntry,
+	tracked bool,
+	initialRemote client.FileRecord,
+	sum *Summary,
+) (resolved bool, latestRemote client.FileRecord, err error) {
+	cur := initialRemote
+	if !tracked || entry.Seq <= 0 || !local.isUTF8 || local.size > MaxMergeBytes ||
+		!isMergeableText(local.bytes) || cur.Deleted || cur.Size > MaxMergeBytes {
+		return false, cur, nil
+	}
+
+	ancestor, okAnc, ancErr := e.fetchAncestorBytes(ctx, normPath, entry.Seq, entry.Hash)
+	if ancErr != nil {
+		return false, cur, ancErr
+	}
+	if !okAnc {
+		return false, cur, nil
+	}
+
+	for retry := 0; retry < maxMergeRetries; retry++ {
+		if cur.Deleted || cur.Size > MaxMergeBytes {
+			return false, cur, nil
+		}
+		remoteBytes, okRem, remErr := e.fetchRemoteMergeBytes(ctx, normPath, cur)
+		if remErr != nil {
+			return false, cur, remErr
+		}
+		if !okRem {
+			return false, cur, nil
+		}
+
+		merged, okMerge := Merge3(ancestor, local.bytes, remoteBytes)
+		if !okMerge {
+			return false, cur, nil
+		}
+		mergedHash := SHA256Hex(merged)
+
+		if strings.EqualFold(mergedHash, cur.Hash) {
+			if localStillMatchesHash(root, normPath, local) {
+				if err := writeAtomicRoot(root, normPath, merged); err != nil {
+					return false, cur, err
+				}
+				e.recordManifestEntry(root, normPath, cur.Seq, cur.Hash)
+				sum.Pulled++
+				sum.Merged++
+			}
+			// If local changed mid-flight, leave manifest at the original entry so the
+			// next sync pass merges/pushes the newer disk edit against its true ancestor.
+			return true, cur, nil
+		}
+
+		// Push merged bytes to server first (base_seq = cur.Seq) before updating local disk.
+		// PUT /v1/file accepts up to 2 MiB UTF-8 and spills >256 KiB to R2 server-side.
+		base := cur.Seq
+		resp2, putErr := e.Client.PutFileWithType(ctx, normPath, string(merged), local.contentType, &base, false)
+		if putErr != nil {
+			var apiErr2 *client.APIError
+			if errors.As(putErr, &apiErr2) && apiErr2.Status == 409 && apiErr2.Code == "conflict" {
+				if apiErr2.Current == nil || apiErr2.Current.Deleted {
+					// Remote deleted the file mid-merge; signal caller to resurrect with base_seq=0.
+					return false, client.FileRecord{FileMeta: client.FileMeta{Path: normPath, Deleted: true}}, nil
+				}
+				cur = *apiErr2.Current
+				continue
+			}
+			return false, cur, putErr
+		}
+
+		if localStillMatchesHash(root, normPath, local) {
+			if err := writeAtomicRoot(root, normPath, merged); err != nil {
+				return false, cur, err
+			}
+			e.recordManifestEntry(root, normPath, resp2.Seq, resp2.Hash)
+			if resp2.Seq == e.Manifest.LastSeq+1 {
+				e.Manifest.LastSeq = resp2.Seq
+			}
+		}
+		// If user edited disk during the merge round-trip, leave disk and manifest at the
+		// original entry (do not advance seq) so the next sync pass merges against the true
+		// ancestor instead of clobbering resp2 with an edit based on the older seq.
+		sum.Merged++
+		if !resp2.Unchanged {
+			sum.Pushed++
+		}
+		return true, cur, nil
+	}
+
+	return false, cur, nil
+}
+
 func (e *Engine) pushOne(ctx context.Context, root *os.Root, normPath, knownActualRel string, sum *Summary) error {
 	return e.pushOneAttempt(ctx, root, normPath, knownActualRel, sum, 0)
 }
@@ -1818,7 +2074,39 @@ func (e *Engine) pushOneAttempt(ctx context.Context, root *os.Root, normPath, kn
 					sum.Pushed++
 					return nil
 				}
-				// True edit-vs-edit conflict: save local copy to .conflict file via streaming copy, apply remote.
+				// Attempt automatic strict non-overlapping 3-way merge before falling back to .conflict-*.
+				resolved, latestRemote, mergeErr := e.tryPushMerge(ctx, root, normPath, local, entry, tracked, *apiErr.Current, sum)
+				if mergeErr != nil {
+					return mergeErr
+				}
+				if resolved {
+					return nil
+				}
+				if latestRemote.Deleted {
+					// Remote deleted the file while we were merging -> resurrect with base_seq=0.
+					delete(e.Manifest.Files, normPath)
+					zero := int64(0)
+					resp2, skipped2, err2 := e.uploadLocal(ctx, root, normPath, local, &zero)
+					if skipped2 {
+						return nil
+					}
+					if err2 != nil {
+						return err2
+					}
+					e.Manifest.Files[normPath] = ManifestEntry{
+						Seq:     resp2.Seq,
+						Hash:    resp2.Hash,
+						Size:    local.size,
+						ModTime: local.modTime.UnixNano(),
+					}
+					if resp2.Seq == e.Manifest.LastSeq+1 {
+						e.Manifest.LastSeq = resp2.Seq
+					}
+					sum.Pushed++
+					return nil
+				}
+
+				// True edit-vs-edit conflict (or ineligible/exhausted retries): save local copy to .conflict file, apply remote.
 				now := e.now()
 				cPath := ConflictPath(normPath, e.Device, now, local.hash)
 				if _, statErr := root.Lstat(cPath); statErr != nil {
@@ -1829,18 +2117,18 @@ func (e *Engine) pushOneAttempt(ctx context.Context, root *os.Root, normPath, kn
 						return err
 					}
 				}
-				remoteHash, err := e.writeRemoteRecord(ctx, root, normPath, *apiErr.Current)
+				remoteHash, err := e.writeRemoteRecord(ctx, root, normPath, latestRemote)
 				if err != nil {
 					return err
 				}
-				e.recordManifestEntry(root, normPath, apiErr.Current.Seq, remoteHash)
+				e.recordManifestEntry(root, normPath, latestRemote.Seq, remoteHash)
 				e.recordConflictMeta(cPath, ConflictMeta{
 					CanonicalPath: normPath,
 					Device:        e.Device,
 					CreatedAt:     now.UTC().Format(time.RFC3339),
 					LocalHash:     local.hash,
 					RemoteHash:    remoteHash,
-					RemoteSeq:     apiErr.Current.Seq,
+					RemoteSeq:     latestRemote.Seq,
 					BaseSeq:       baseSeq,
 					Reason:        "push-409",
 				})

@@ -468,6 +468,9 @@ func cmdSync(ctx context.Context, cfg config.Config, api *client.Client, jsonOut
 	}
 	fmt.Printf("Synced %s (seq %d): pulled %d, pushed %d, deleted %d",
 		cfg.Dir, sum.LastSeq, sum.Pulled, sum.Pushed, sum.Deleted)
+	if sum.Merged > 0 {
+		fmt.Printf(", merged %d", sum.Merged)
+	}
 	if len(sum.Conflicts) > 0 {
 		fmt.Printf(", conflicts %d", len(sum.Conflicts))
 	}
