@@ -29,10 +29,11 @@ type ConflictMeta struct {
 }
 
 type Manifest struct {
-	LastSeq   int64                    `json:"last_seq"`
-	SavedAt   int64                    `json:"saved_at,omitempty"`
-	Files     map[string]ManifestEntry `json:"files"`
-	Conflicts map[string]ConflictMeta  `json:"conflicts,omitempty"`
+	LastSeq          int64                    `json:"last_seq"`
+	SavedAt          int64                    `json:"saved_at,omitempty"`
+	MaxSyncFileBytes int64                    `json:"max_sync_file_bytes,omitempty"`
+	Files            map[string]ManifestEntry `json:"files"`
+	Conflicts        map[string]ConflictMeta  `json:"conflicts,omitempty"`
 }
 
 func NewManifest() Manifest {

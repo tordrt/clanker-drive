@@ -42,13 +42,14 @@ type PullResult struct {
 }
 
 type Engine struct {
-	Client   *client.Client
-	SyncDir  string
-	StateDir string
-	Device   string
-	Manifest Manifest
-	Skipped  map[string]string
-	Now      func() time.Time
+	Client           *client.Client
+	SyncDir          string
+	StateDir         string
+	Device           string
+	MaxSyncFileBytes int64 // 0 = unlimited (follow server max_file_bytes)
+	Manifest         Manifest
+	Skipped          map[string]string
+	Now              func() time.Time
 }
 
 func NewEngine(c *client.Client, syncDir, stateDir, device string) (*Engine, error) {
@@ -82,8 +83,37 @@ func (e *Engine) now() time.Time {
 }
 
 func (e *Engine) saveManifest() error {
+	return e.saveManifestWithCap(true)
+}
+
+func (e *Engine) saveManifestWithCap(updateCap bool) error {
 	e.Manifest.SavedAt = e.now().UnixNano()
+	if updateCap {
+		e.Manifest.MaxSyncFileBytes = e.MaxSyncFileBytes
+	}
 	return SaveManifest(e.StateDir, e.Manifest)
+}
+
+func (e *Engine) serverCaps(ctx context.Context) client.ServerCapabilities {
+	if e.Client == nil {
+		return client.DefaultCapabilities()
+	}
+	caps, err := e.Client.Capabilities(ctx)
+	if err != nil {
+		return client.DefaultCapabilities()
+	}
+	return caps
+}
+
+func (e *Engine) effectiveMaxFileBytes(caps client.ServerCapabilities) int64 {
+	limit := caps.MaxFileBytes
+	if limit <= 0 {
+		limit = MaxFileBytes
+	}
+	if e.MaxSyncFileBytes > 0 && e.MaxSyncFileBytes < limit {
+		return e.MaxSyncFileBytes
+	}
+	return limit
 }
 
 func (e *Engine) openRoot() (*os.Root, error) {
@@ -250,6 +280,88 @@ func writeAtomicStreamRoot(root *os.Root, normRel string, writeFn func(w io.Writ
 	return nil
 }
 
+func isValidSHA256HexString(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// writeAtomicResumableBlobRoot stages a large blob download directly inside the destination
+// directory under a hard-ignored .cd-tmp-dl-<hash16>.part name so interrupted downloads can
+// resume via HTTP Range and complete via an atomic same-filesystem os.Root.Rename.
+func writeAtomicResumableBlobRoot(root *os.Root, normRel, hash string, fn func(f *os.File) error) error {
+	if !isValidSHA256HexString(hash) {
+		return fmt.Errorf("invalid blob sha256 hash %q", hash)
+	}
+	if isSym, err := hasSymlinkComponent(root, normRel); err != nil {
+		return err
+	} else if isSym {
+		return fmt.Errorf("refusing to write through symlink at %q", normRel)
+	}
+
+	dir := path.Dir(normRel)
+	if dir != "." && dir != "" {
+		if err := root.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+
+	tag := strings.ToLower(hash)[:16]
+	tmpName := ".cd-tmp-dl-" + tag + ".part"
+	tmpRel := tmpName
+	if dir != "." && dir != "" {
+		tmpRel = dir + "/" + tmpName
+	}
+
+	// Refuse to follow an existing symlink or non-regular file at the staging path.
+	if existingInfo, lErr := root.Lstat(tmpRel); lErr == nil {
+		if existingInfo.Mode()&os.ModeSymlink != 0 || !existingInfo.Mode().IsRegular() {
+			return fmt.Errorf("refusing to write resumable staging file through non-regular/symlink %q", tmpRel)
+		}
+	} else if !errors.Is(lErr, os.ErrNotExist) {
+		return lErr
+	}
+
+	f, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	lstatInfo, lErr := root.Lstat(tmpRel)
+	fstatInfo, fErr := f.Stat()
+	if lErr != nil || fErr != nil || lstatInfo.Mode()&os.ModeSymlink != 0 || !fstatInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fstatInfo) {
+		_ = f.Close()
+		return fmt.Errorf("refusing to write resumable staging file through changed/symlink %q", tmpRel)
+	}
+
+	if err := fn(f); err != nil {
+		_ = f.Close()
+		var apiErr *client.APIError
+		if errors.As(err, &apiErr) && (apiErr.Status == 404 || apiErr.Status == 410) {
+			_ = root.Remove(tmpRel)
+		}
+		// Keep .part file intact on retriable errors so subsequent sync passes can resume via Range.
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := root.Rename(tmpRel, normRel); err != nil {
+		return err
+	}
+	return nil
+}
+
 // writeAtomicRoot writes data to a .cd-tmp-* file in the same parent directory inside
 // root and atomically renames it into place, refusing to traverse any symlink component.
 func writeAtomicRoot(root *os.Root, normRel string, data []byte) error {
@@ -348,13 +460,23 @@ type localFileState struct {
 }
 
 func readLocalStateRoot(root *os.Root, normRel string) (localFileState, error) {
-	return readLocalStateKnown(root, normRel, "")
+	return readLocalStateWithLimits(root, normRel, "", MaxFileBytes, InlineMaxBytes)
 }
 
-// readLocalStateKnown streams a file inside root in 32 KiB chunks to compute its SHA-256
-// and MIME type without buffering large/binary files in RAM. Only UTF-8 files <= InlineMaxBytes
-// retain their bytes in memory.
 func readLocalStateKnown(root *os.Root, normRel, knownActualRel string) (localFileState, error) {
+	return readLocalStateWithLimits(root, normRel, knownActualRel, MaxFileBytes, InlineMaxBytes)
+}
+
+// readLocalStateWithLimits streams a file inside root in 32 KiB chunks to compute its SHA-256
+// and MIME type without buffering large/binary files in RAM. Only UTF-8 files <= inlineMaxBytes
+// retain their bytes in memory.
+func readLocalStateWithLimits(root *os.Root, normRel, knownActualRel string, maxFileBytes, inlineMaxBytes int64) (localFileState, error) {
+	if maxFileBytes <= 0 {
+		maxFileBytes = MaxFileBytes
+	}
+	if inlineMaxBytes <= 0 {
+		inlineMaxBytes = InlineMaxBytes
+	}
 	var actualRel string
 	var exactCase, exists, isSym bool
 	var err error
@@ -392,7 +514,7 @@ func readLocalStateKnown(root *os.Root, normRel, knownActualRel string) (localFi
 	if !lstatInfo.Mode().IsRegular() {
 		return localFileState{exists: true, exactCase: exactCase, actualRel: actualRel, isRegular: false}, nil
 	}
-	if lstatInfo.Size() > MaxFileBytes {
+	if lstatInfo.Size() > maxFileBytes {
 		return localFileState{
 			exists:    true,
 			exactCase: exactCase,
@@ -433,7 +555,7 @@ func readLocalStateKnown(root *os.Root, normRel, knownActualRel string) (localFi
 		if n > 0 {
 			part := chunk[:n]
 			total += int64(n)
-			if total > MaxFileBytes {
+			if total > maxFileBytes {
 				return localFileState{
 					exists:    true,
 					exactCase: exactCase,
@@ -452,7 +574,7 @@ func readLocalStateKnown(root *os.Root, normRel, knownActualRel string) (localFi
 				sniff = append(sniff, part[:need]...)
 			}
 			if keepInline {
-				if total <= InlineMaxBytes {
+				if total <= inlineMaxBytes {
 					inlineBuf = append(inlineBuf, part...)
 				} else {
 					inlineBuf = nil
@@ -581,8 +703,16 @@ func (e *Engine) PullRemoteDetailed(ctx context.Context) (PullResult, error) {
 		return nil
 	}
 
+	// If the user raised (or removed) this device's max_sync_file_bytes cap since the last
+	// sync, scan from seq 0 once so previously skipped large remote files are now pulled.
+	sinceSeq := e.Manifest.LastSeq
+	if sinceSeq > 0 && e.Manifest.MaxSyncFileBytes > 0 &&
+		(e.MaxSyncFileBytes == 0 || e.MaxSyncFileBytes > e.Manifest.MaxSyncFileBytes) {
+		sinceSeq = 0
+	}
+
 	for {
-		resp, err := e.Client.GetChanges(ctx, e.Manifest.LastSeq, 100, 4*1024*1024)
+		resp, err := e.Client.GetChanges(ctx, sinceSeq, 100, 4*1024*1024)
 		if err != nil {
 			return res, err
 		}
@@ -617,18 +747,23 @@ func (e *Engine) PullRemoteDetailed(ctx context.Context) (PullResult, error) {
 		if maxPass1Seq > e.Manifest.LastSeq {
 			e.Manifest.LastSeq = maxPass1Seq
 		}
+		for _, ch := range resp.Changes {
+			if ch.Seq > sinceSeq {
+				sinceSeq = ch.Seq
+			}
+		}
 
 		if !resp.HasMore {
 			if resp.LatestSeq > e.Manifest.LastSeq {
 				e.Manifest.LastSeq = resp.LatestSeq
 			}
-			if err := e.saveManifest(); err != nil {
+			if err := e.saveManifestWithCap(true); err != nil {
 				return res, err
 			}
 			break
 		}
 
-		if err := e.saveManifest(); err != nil {
+		if err := e.saveManifestWithCap(false); err != nil {
 			return res, err
 		}
 	}
@@ -649,12 +784,34 @@ func (e *Engine) writeRemoteRecord(ctx context.Context, root *os.Root, normPath 
 	if rec.Hash == "" {
 		return "", fmt.Errorf("server returned R2 file %q without hash", normPath)
 	}
-	maxDown := int64(MaxFileBytes)
-	if rec.Size > maxDown {
+	caps := e.serverCaps(ctx)
+	maxDown := e.effectiveMaxFileBytes(caps)
+	if rec.Size > 0 && rec.Size < maxDown {
 		maxDown = rec.Size
+	} else if rec.Size == 0 {
+		maxDown = 1
 	}
-	if maxDown > MaxDownloadBytes {
-		maxDown = MaxDownloadBytes
+	usePresigned := caps.DirectUpload && rec.Size > caps.DirectUploadThresholdBytes
+	if usePresigned {
+		var actualHash string
+		err := writeAtomicResumableBlobRoot(root, normPath, rec.Hash, func(f *os.File) error {
+			written, gotHash, dlErr := e.Client.DownloadBlobResumable(ctx, rec.Hash, rec.Size, f, true, maxDown)
+			if dlErr != nil {
+				return dlErr
+			}
+			if !strings.EqualFold(gotHash, rec.Hash) {
+				return fmt.Errorf("blob hash mismatch for %q: expected %s, got %s", normPath, rec.Hash, gotHash)
+			}
+			if rec.Size >= 0 && written != rec.Size {
+				return fmt.Errorf("blob size mismatch for %q: expected %d, got %d", normPath, rec.Size, written)
+			}
+			actualHash = gotHash
+			return nil
+		})
+		if err != nil {
+			return "", err
+		}
+		return actualHash, nil
 	}
 	var actualHash string
 	var written int64
@@ -795,7 +952,21 @@ func (e *Engine) applyRemoteChange(ctx context.Context, root *os.Root, ch client
 		}
 	}
 
-	local, err := readLocalStateRoot(root, normPath)
+	caps := e.serverCaps(ctx)
+	maxSyncBytes := e.effectiveMaxFileBytes(caps)
+
+	// Remote tombstone (delete): clear any stale skipped marker.
+	if ch.Deleted {
+		delete(e.Skipped, normPath)
+	} else if e.MaxSyncFileBytes > 0 && ch.Size > e.MaxSyncFileBytes {
+		// Remote file exceeds this device's max_sync_file_bytes cap: keep any prior manifest
+		// tracking intact so a stale local copy is neither repeatedly pushed (409 loop) nor
+		// resurrected on remote delete, and skip auto-download.
+		e.Skipped[normPath] = fmt.Sprintf("too-large-for-device-sync (%d bytes > %d)", ch.Size, e.MaxSyncFileBytes)
+		return "", "", false, false, nil
+	}
+
+	local, err := readLocalStateWithLimits(root, normPath, "", maxSyncBytes, caps.InlineMaxBytes)
 	if err != nil {
 		return "", "", false, false, err
 	}
@@ -838,9 +1009,10 @@ func (e *Engine) applyRemoteChange(ctx context.Context, root *os.Root, ch client
 		return "", "", false, false, nil
 	}
 	if local.exists && local.tooLarge {
-		e.Skipped[normPath] = fmt.Sprintf("too-large (%d bytes > %d)", local.size, MaxFileBytes)
+		e.Skipped[normPath] = fmt.Sprintf("too-large (%d bytes > %d)", local.size, maxSyncBytes)
 		return "", "", false, false, nil
 	}
+	delete(e.Skipped, normPath)
 
 	if local.exists && local.exactCase && local.hash == ch.Hash {
 		// Already identical on disk with exact case (0 bytes downloaded for R2!).
@@ -1580,6 +1752,27 @@ func (e *Engine) PushAll(ctx context.Context) (Summary, error) {
 		return sum, err
 	}
 
+	caps := e.serverCaps(ctx)
+	sizeByPath := make(map[string]int64, len(diskPaths))
+	for _, p := range diskPaths {
+		if info, statErr := root.Lstat(actualByNorm[p]); statErr == nil && info.Mode().IsRegular() {
+			sizeByPath[p] = info.Size()
+		}
+	}
+	// Push small/inline files ahead of large blobs so multi-hundred-MiB uploads don't stall
+	// quick Markdown/text edits within the same pass.
+	sort.Slice(diskPaths, func(i, j int) bool {
+		si, sj := sizeByPath[diskPaths[i]], sizeByPath[diskPaths[j]]
+		largeI, largeJ := si > caps.InlineMaxBytes, sj > caps.InlineMaxBytes
+		if largeI != largeJ {
+			return !largeI
+		}
+		if largeI && si != sj {
+			return si < sj
+		}
+		return diskPaths[i] < diskPaths[j]
+	})
+
 	for _, p := range diskPaths {
 		if _, wasMoved := movedNew[p]; wasMoved {
 			continue
@@ -1598,12 +1791,16 @@ func (e *Engine) PushAll(ctx context.Context) (Summary, error) {
 		if err := e.pushOne(ctx, root, p, actualByNorm[p], &sum); err != nil {
 			return sum, err
 		}
+		// Checkpoint manifest after pushing a large blob so interrupted passes don't redo work.
+		if sizeByPath[p] > caps.DirectUploadThresholdBytes {
+			_ = e.saveManifest()
+		}
 	}
 
 	// Clean stale local Skipped entries for files no longer on disk or newly ignored,
-	// preserving remote-origin invalid-remote-path entries until tombstoned remotely.
+	// preserving remote-origin skip entries until pulled or tombstoned remotely.
 	for p, reason := range e.Skipped {
-		if strings.HasPrefix(reason, "invalid-remote-path:") {
+		if strings.HasPrefix(reason, "invalid-remote-path:") || strings.HasPrefix(reason, "too-large-for-device-sync") {
 			continue
 		}
 		if ignore.Match(p, false) || ignore.Match(p, true) {
@@ -1760,7 +1957,7 @@ func (e *Engine) PushPaths(ctx context.Context, relPaths []string) (Summary, err
 		}
 	}
 
-	if err := e.saveManifest(); err != nil {
+	if err := e.saveManifestWithCap(false); err != nil {
 		return sum, err
 	}
 	sum.LastSeq = e.Manifest.LastSeq
@@ -1768,6 +1965,10 @@ func (e *Engine) PushPaths(ctx context.Context, relPaths []string) (Summary, err
 }
 
 func (e *Engine) deleteOne(ctx context.Context, normPath string, sum *Summary) error {
+	if strings.HasPrefix(e.Skipped[normPath], "too-large-for-device-sync") {
+		delete(e.Manifest.Files, normPath)
+		return nil
+	}
 	delete(e.Skipped, normPath)
 	entry, tracked := e.Manifest.Files[normPath]
 	if !tracked {
@@ -1777,6 +1978,11 @@ func (e *Engine) deleteOne(ctx context.Context, normPath string, sum *Summary) e
 	if err != nil {
 		var apiErr *client.APIError
 		if errors.As(err, &apiErr) && apiErr.Status == 409 {
+			if apiErr.Current != nil && !apiErr.Current.Deleted && e.MaxSyncFileBytes > 0 && apiErr.Current.Size > e.MaxSyncFileBytes {
+				e.Skipped[normPath] = fmt.Sprintf("too-large-for-device-sync (%d bytes > %d)", apiErr.Current.Size, e.MaxSyncFileBytes)
+				delete(e.Manifest.Files, normPath)
+				return nil
+			}
 			// Remote changed after our last pull; pull to restore newer remote state.
 			pullRes, pullErr := e.PullRemoteDetailed(ctx)
 			if pullErr != nil {
@@ -1819,13 +2025,52 @@ func (e *Engine) deleteOne(ctx context.Context, normPath string, sum *Summary) e
 var errLocalChangedDuringUpload = errors.New("local file changed during streaming upload")
 
 func (e *Engine) uploadLocal(ctx context.Context, root *os.Root, normPath string, local localFileState, baseSeq *int64) (client.FileRecord, bool, error) {
+	caps := e.serverCaps(ctx)
+
 	// Fast path: small UTF-8 text goes inline via JSON PUT /v1/file.
-	if local.isUTF8 && local.size <= InlineMaxBytes {
+	if local.isUTF8 && local.size <= caps.InlineMaxBytes {
 		rec, err := e.Client.PutFileWithType(ctx, normPath, string(local.bytes), local.contentType, baseSeq, false)
 		return rec, false, err
 	}
 
-	// Binary or > InlineMaxBytes: try 0-byte dedup commit first, then stream PUT /v1/file/raw.
+	// Large blob path: direct-to-R2 presigned PUT or parallel resumable multipart when enabled.
+	if caps.DirectUpload && local.size > caps.DirectUploadThresholdBytes {
+		lstatInfo, statErr := root.Lstat(local.actualRel)
+		if statErr != nil {
+			return client.FileRecord{}, false, statErr
+		}
+		if lstatInfo.Mode()&os.ModeSymlink != 0 || !lstatInfo.Mode().IsRegular() {
+			return client.FileRecord{}, false, errLocalChangedDuringUpload
+		}
+		f, openErr := root.Open(local.actualRel)
+		if openErr != nil {
+			return client.FileRecord{}, false, openErr
+		}
+		defer f.Close()
+
+		fstatInfo, fstatErr := f.Stat()
+		if fstatErr != nil {
+			return client.FileRecord{}, false, fstatErr
+		}
+		if !os.SameFile(lstatInfo, fstatInfo) || !fstatInfo.Mode().IsRegular() ||
+			fstatInfo.Size() != local.size || !fstatInfo.ModTime().Equal(local.modTime) {
+			return client.FileRecord{}, false, errLocalChangedDuringUpload
+		}
+
+		rec, err := e.Client.UploadFileDirect(ctx, client.DirectUploadOptions{
+			Path:        normPath,
+			File:        f,
+			Size:        local.size,
+			Hash:        local.hash,
+			ContentType: local.contentType,
+			BaseSeq:     baseSeq,
+			Force:       false,
+			StateDir:    e.StateDir,
+		})
+		return rec, false, err
+	}
+
+	// Binary or > InlineMaxBytes (within Worker streaming threshold): try 0-byte dedup commit first, then stream PUT /v1/file/raw.
 	rec, err := e.Client.CommitBlob(ctx, normPath, local.hash, local.size, local.contentType, baseSeq, false)
 	if err == nil {
 		return rec, false, nil
@@ -1995,7 +2240,12 @@ func (e *Engine) pushOne(ctx context.Context, root *os.Root, normPath, knownActu
 }
 
 func (e *Engine) pushOneAttempt(ctx context.Context, root *os.Root, normPath, knownActualRel string, sum *Summary, attempt int) error {
-	local, err := readLocalStateKnown(root, normPath, knownActualRel)
+	if strings.HasPrefix(e.Skipped[normPath], "too-large-for-device-sync") {
+		return nil
+	}
+	caps := e.serverCaps(ctx)
+	maxSyncBytes := e.effectiveMaxFileBytes(caps)
+	local, err := readLocalStateWithLimits(root, normPath, knownActualRel, maxSyncBytes, caps.InlineMaxBytes)
 	if err != nil {
 		return err
 	}
@@ -2014,7 +2264,7 @@ func (e *Engine) pushOneAttempt(ctx context.Context, root *os.Root, normPath, kn
 		return nil
 	}
 	if local.tooLarge {
-		e.Skipped[normPath] = fmt.Sprintf("too-large (%d bytes > %d)", local.size, MaxFileBytes)
+		e.Skipped[normPath] = fmt.Sprintf("too-large (%d bytes > %d)", local.size, maxSyncBytes)
 		return nil
 	}
 	delete(e.Skipped, normPath)
@@ -2106,7 +2356,13 @@ func (e *Engine) pushOneAttempt(ctx context.Context, root *os.Root, normPath, kn
 					return nil
 				}
 
-				// True edit-vs-edit conflict (or ineligible/exhausted retries): save local copy to .conflict file, apply remote.
+				// True edit-vs-edit conflict: guard against bypassing max_sync_file_bytes when
+				// the remote version exceeds this device's auto-sync cap.
+				if e.MaxSyncFileBytes > 0 && latestRemote.Size > e.MaxSyncFileBytes {
+					e.Skipped[normPath] = fmt.Sprintf("too-large-for-device-sync (%d bytes > %d)", latestRemote.Size, e.MaxSyncFileBytes)
+					return nil
+				}
+				// Save local copy to .conflict file via streaming copy, apply remote.
 				now := e.now()
 				cPath := ConflictPath(normPath, e.Device, now, local.hash)
 				if _, statErr := root.Lstat(cPath); statErr != nil {

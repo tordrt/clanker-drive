@@ -15,6 +15,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -104,19 +105,48 @@ type HistoryResponse struct {
 }
 
 type HealthResponse struct {
-	LiveFiles        int   `json:"live_files"`
-	InlineFiles      int   `json:"inline_files"`
-	R2Files          int   `json:"r2_files"`
-	Tombstones       int   `json:"tombstones"`
-	LatestSeq        int64 `json:"latest_seq"`
-	TotalBytes       int64 `json:"total_bytes"`
-	VersionsCount    int64 `json:"versions_count"`
-	VersionsBytes    int64 `json:"versions_bytes"`
-	ConnectedClients int   `json:"connected_clients"`
-	BlobStorage      bool  `json:"blob_storage"`
-	InlineMaxBytes   int64 `json:"inline_max_bytes"`
-	MaxFileBytes     int64 `json:"max_file_bytes"`
-	DBSizeBytes      int64 `json:"db_size_bytes"`
+	LiveFiles                  int   `json:"live_files"`
+	InlineFiles                int   `json:"inline_files"`
+	R2Files                    int   `json:"r2_files"`
+	Tombstones                 int   `json:"tombstones"`
+	LatestSeq                  int64 `json:"latest_seq"`
+	TotalBytes                 int64 `json:"total_bytes"`
+	VersionsCount              int64 `json:"versions_count"`
+	VersionsBytes              int64 `json:"versions_bytes"`
+	ConnectedClients           int   `json:"connected_clients"`
+	BlobStorage                bool  `json:"blob_storage"`
+	DirectUpload               bool  `json:"direct_upload"`
+	InlineMaxBytes             int64 `json:"inline_max_bytes"`
+	WorkerMaxFileBytes         int64 `json:"worker_max_file_bytes"`
+	DirectUploadThresholdBytes int64 `json:"direct_upload_threshold_bytes"`
+	MultipartThresholdBytes    int64 `json:"multipart_threshold_bytes"`
+	MultipartPartSizeBytes     int64 `json:"multipart_part_size_bytes"`
+	MaxFileBytes               int64 `json:"max_file_bytes"`
+	DBSizeBytes                int64 `json:"db_size_bytes"`
+}
+
+type ServerCapabilities struct {
+	BlobStorage                bool
+	DirectUpload               bool
+	InlineMaxBytes             int64
+	WorkerMaxFileBytes         int64
+	DirectUploadThresholdBytes int64
+	MultipartThresholdBytes    int64
+	MultipartPartSizeBytes     int64
+	MaxFileBytes               int64
+}
+
+func DefaultCapabilities() ServerCapabilities {
+	return ServerCapabilities{
+		BlobStorage:                true,
+		DirectUpload:               false,
+		InlineMaxBytes:             256 * 1024,
+		WorkerMaxFileBytes:         95 * 1024 * 1024,
+		DirectUploadThresholdBytes: 32 * 1024 * 1024,
+		MultipartThresholdBytes:    100 * 1024 * 1024,
+		MultipartPartSizeBytes:     16 * 1024 * 1024,
+		MaxFileBytes:               95 * 1024 * 1024,
+	}
 }
 
 type ChangeNotify struct {
@@ -147,6 +177,10 @@ type Client struct {
 	HTTP          *http.Client
 	StreamHTTP    *http.Client
 	serverVersion atomic.Int64
+
+	capsMu     sync.Mutex
+	capsLoaded bool
+	caps       ServerCapabilities
 }
 
 const (
@@ -198,6 +232,25 @@ func readBodyLimited(r io.Reader, limit int64) ([]byte, error) {
 	return data, nil
 }
 
+type idleTimeoutConn struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (c *idleTimeoutConn) Read(b []byte) (int, error) {
+	if c.timeout > 0 {
+		_ = c.Conn.SetDeadline(time.Now().Add(c.timeout))
+	}
+	return c.Conn.Read(b)
+}
+
+func (c *idleTimeoutConn) Write(b []byte) (int, error) {
+	if c.timeout > 0 {
+		_ = c.Conn.SetDeadline(time.Now().Add(c.timeout))
+	}
+	return c.Conn.Write(b)
+}
+
 func New(baseURL, token string) *Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConns = 16
@@ -207,6 +260,17 @@ func New(baseURL, token string) *Client {
 	streamTransport := transport.Clone()
 	streamTransport.TLSHandshakeTimeout = 15 * time.Second
 	streamTransport.ResponseHeaderTimeout = 60 * time.Second
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	streamTransport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &idleTimeoutConn{Conn: conn, timeout: 90 * time.Second}, nil
+	}
 
 	noRedirect := func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -330,7 +394,67 @@ func (c *Client) doJSON(ctx context.Context, method, path string, query url.Valu
 func (c *Client) Health(ctx context.Context) (HealthResponse, error) {
 	var out HealthResponse
 	err := c.doJSON(ctx, http.MethodGet, "/v1/health", nil, nil, &out)
+	if err == nil {
+		c.updateCapsFromHealth(out)
+	}
 	return out, err
+}
+
+func (c *Client) updateCapsFromHealth(h HealthResponse) ServerCapabilities {
+	caps := DefaultCapabilities()
+	caps.BlobStorage = h.BlobStorage
+	caps.DirectUpload = h.DirectUpload
+	if h.InlineMaxBytes > 0 {
+		caps.InlineMaxBytes = h.InlineMaxBytes
+	}
+	if h.MaxFileBytes > 0 {
+		caps.MaxFileBytes = h.MaxFileBytes
+	} else if !h.BlobStorage {
+		caps.MaxFileBytes = 2 * 1024 * 1024
+	}
+	if h.WorkerMaxFileBytes > 0 {
+		caps.WorkerMaxFileBytes = h.WorkerMaxFileBytes
+	} else if !h.DirectUpload && h.MaxFileBytes > 0 {
+		caps.WorkerMaxFileBytes = h.MaxFileBytes
+	}
+	if h.DirectUploadThresholdBytes > 0 {
+		caps.DirectUploadThresholdBytes = h.DirectUploadThresholdBytes
+	}
+	if h.MultipartThresholdBytes > 0 {
+		caps.MultipartThresholdBytes = h.MultipartThresholdBytes
+	}
+	if h.MultipartPartSizeBytes > 0 {
+		caps.MultipartPartSizeBytes = h.MultipartPartSizeBytes
+	}
+	c.capsMu.Lock()
+	c.caps = caps
+	c.capsLoaded = true
+	c.capsMu.Unlock()
+	return caps
+}
+
+// Capabilities returns cached server transfer capabilities, fetching /v1/health if needed.
+func (c *Client) Capabilities(ctx context.Context) (ServerCapabilities, error) {
+	c.capsMu.Lock()
+	if c.capsLoaded {
+		caps := c.caps
+		c.capsMu.Unlock()
+		return caps, nil
+	}
+	c.capsMu.Unlock()
+
+	h, err := c.Health(ctx)
+	if err != nil {
+		return DefaultCapabilities(), err
+	}
+	return c.updateCapsFromHealth(h), nil
+}
+
+// InvalidateCapabilities clears cached server capabilities so the next call re-fetches /v1/health.
+func (c *Client) InvalidateCapabilities() {
+	c.capsMu.Lock()
+	c.capsLoaded = false
+	c.capsMu.Unlock()
 }
 
 func (c *Client) GetChanges(ctx context.Context, since int64, limit int, maxBytes int) (ChangesResponse, error) {

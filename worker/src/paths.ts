@@ -3,7 +3,16 @@
 
 export const MAX_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB legacy/no-R2 inline cap
 export const DEFAULT_INLINE_MAX_BYTES = 256 * 1024; // 256 KiB inline cap when R2 is bound
-export const DEFAULT_MAX_FILE_BYTES = 95 * 1024 * 1024; // 95 MiB single-request streaming cap
+export const DEFAULT_WORKER_MAX_FILE_BYTES = 95 * 1024 * 1024; // 95 MiB single-request Worker streaming cap
+export const DEFAULT_MAX_FILE_BYTES = DEFAULT_WORKER_MAX_FILE_BYTES;
+export const DEFAULT_DIRECT_MAX_FILE_BYTES = 50 * 1024 * 1024 * 1024; // 50 GiB default max when R2 S3 direct upload is enabled
+export const HARD_MAX_DIRECT_FILE_BYTES = 5 * 1024 * 1024 * 1024 * 1024; // 5 TiB R2 object limit
+export const DEFAULT_DIRECT_UPLOAD_THRESHOLD_BYTES = 32 * 1024 * 1024; // 32 MiB
+export const DEFAULT_MULTIPART_THRESHOLD_BYTES = 100 * 1024 * 1024; // 100 MiB
+export const DEFAULT_MULTIPART_PART_SIZE_BYTES = 16 * 1024 * 1024; // 16 MiB
+export const MIN_MULTIPART_PART_SIZE_BYTES = 5 * 1024 * 1024; // 5 MiB R2 minimum non-trailing part size
+export const MAX_MULTIPART_PART_SIZE_BYTES = 5 * 1024 * 1024 * 1024; // 5 GiB R2 single-part / single-PUT limit
+export const MAX_MULTIPART_PARTS = 10_000;
 export const DEFAULT_PRESSURE_BYTES = 7_500_000_000; // 7.5 GB DO SQLite pressure valve (Workers Paid 10 GB cap)
 export const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 export const MAX_PATH_BYTES = 512;
@@ -131,10 +140,65 @@ export function isValidSha256Hex(s: unknown): s is string {
   return typeof s === "string" && /^[0-9a-fA-F]{64}$/.test(s);
 }
 
+/** Convert a 64-character hex SHA-256 string to standard base64 (44 chars). */
+export function sha256HexToBase64(hex: string): string {
+  const bytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
+    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin);
+}
+
+/** Validate a standard base64-encoded 32-byte SHA-256 digest (44 chars ending with '='). */
+export function isValidSha256Base64(s: unknown): s is string {
+  return typeof s === "string" && /^[A-Za-z0-9+/]{43}=$/.test(s);
+}
+
+/**
+ * Compute an R2-compliant uniform non-trailing multipart part size and part count.
+ * R2 requires all non-trailing parts to have the exact same byte size (>= 5 MiB, <= 5 GiB, <= 10,000 parts).
+ */
+export function computeMultipartPlan(
+  size: number,
+  preferredPartSize = DEFAULT_MULTIPART_PART_SIZE_BYTES,
+  minPartSize = MIN_MULTIPART_PART_SIZE_BYTES,
+): { partSize: number; totalParts: number } {
+  const floor = Math.max(1024, Math.floor(minPartSize));
+  let partSize = Math.max(floor, Math.min(Math.floor(preferredPartSize), MAX_MULTIPART_PART_SIZE_BYTES));
+  if (size <= 0) {
+    return { partSize, totalParts: 1 };
+  }
+  if (Math.ceil(size / partSize) > MAX_MULTIPART_PARTS) {
+    const rawMin = Math.ceil(size / MAX_MULTIPART_PARTS);
+    const mib = 1024 * 1024;
+    partSize = Math.min(MAX_MULTIPART_PART_SIZE_BYTES, Math.ceil(rawMin / mib) * mib);
+  }
+  const totalParts = Math.ceil(size / partSize);
+  if (totalParts > MAX_MULTIPART_PARTS) {
+    throw new DriveError(413, "file_too_large", `file size ${size} exceeds maximum multipart capacity`);
+  }
+  return { partSize, totalParts };
+}
+
+/** Return the exact byte length of 1-based partNumber for a given total size and partSize. */
+export function multipartPartLength(size: number, partSize: number, partNumber: number, totalParts: number): number {
+  if (partNumber < 1 || partNumber > totalParts) {
+    throw new DriveError(400, "invalid_part_number", `part_number ${partNumber} out of range 1..${totalParts}`);
+  }
+  if (partNumber < totalParts) {
+    return partSize;
+  }
+  return size - (totalParts - 1) * partSize;
+}
+
 /** Sanitize an HTTP Content-Type header value for safe storage and replay. */
 export function sanitizeContentType(raw: string | null | undefined, fallback = DEFAULT_BINARY_CONTENT_TYPE): string {
   if (!raw) return fallback;
-  const trimmed = raw.trim();
+  const trimmed = raw.trim().replace(/[ \t]+/g, " ");
   if (!trimmed || trimmed.length > 128) return fallback;
   for (let i = 0; i < trimmed.length; i++) {
     const code = trimmed.charCodeAt(i);

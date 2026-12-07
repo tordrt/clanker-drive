@@ -3,13 +3,20 @@ import type { Env } from "./env.d.ts";
 import { sha256Hex, validTokenHashes } from "./auth.ts";
 import {
   DEFAULT_BINARY_CONTENT_TYPE,
+  DEFAULT_DIRECT_MAX_FILE_BYTES,
+  DEFAULT_DIRECT_UPLOAD_THRESHOLD_BYTES,
   DEFAULT_INLINE_MAX_BYTES,
-  DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_MULTIPART_PART_SIZE_BYTES,
+  DEFAULT_MULTIPART_THRESHOLD_BYTES,
   DEFAULT_PRESSURE_BYTES,
   DEFAULT_TEXT_CONTENT_TYPE,
+  DEFAULT_WORKER_MAX_FILE_BYTES,
   DriveError,
+  HARD_MAX_DIRECT_FILE_BYTES,
   MAX_FILE_BYTES,
+  MAX_MULTIPART_PART_SIZE_BYTES,
   MAX_QUERY_CHARS,
+  MIN_MULTIPART_PART_SIZE_BYTES,
   buildFtsQuery,
   isValidSha256Hex,
   normalizePath,
@@ -19,6 +26,7 @@ import {
   sanitizeContentType,
   validateContent,
 } from "./paths.ts";
+import { resolveR2S3Config } from "./r2-s3.ts";
 
 export type StorageKind = "inline" | "r2";
 
@@ -97,11 +105,30 @@ interface RawFileRow {
   updated_by: string;
 }
 
-const SCHEMA_VERSION = 3;
+export interface UploadSession {
+  upload_id: string;
+  mode: "single" | "multipart";
+  r2_upload_id?: string | null;
+  path: string;
+  hash: string;
+  blob_key: string;
+  size: number;
+  content_type: string;
+  part_size?: number | null;
+  total_parts?: number | null;
+  base_seq?: number | null;
+  force: boolean;
+  actor: string;
+  created_at: number;
+  expires_at: number;
+}
+
+const SCHEMA_VERSION = 4;
 const MAX_TOTAL_WS = 64;
 const MAX_WS_PER_TOKEN = 16;
 const IN_FLIGHT_BLOB_TTL_MS = 10 * 60 * 1000; // 10 min
 const GC_DELETING_TTL_MS = 60 * 1000; // 60 s
+const UPLOAD_SESSION_MAX_LIFETIME_MS = 24 * 60 * 60 * 1000; // 24 h max lease extension
 
 function normStorage(s: string | undefined | null): StorageKind {
   return s === "r2" ? "r2" : "inline";
@@ -160,14 +187,63 @@ export class ClankerDriveDO extends DurableObject<Env> {
     return Boolean(this.env.DRIVE_BUCKET);
   }
 
+  private hasDirectR2(): boolean {
+    return this.hasR2() && resolveR2S3Config(this.env) !== null;
+  }
+
   private inlineMaxBytes(): number {
     if (!this.hasR2()) return MAX_FILE_BYTES;
     return parseEnvBytes(this.env.CLANKER_DRIVE_INLINE_MAX_BYTES, DEFAULT_INLINE_MAX_BYTES, 0, MAX_FILE_BYTES);
   }
 
+  private workerMaxFileBytes(): number {
+    if (!this.hasR2()) return MAX_FILE_BYTES;
+    if (this.hasDirectR2()) {
+      return Math.min(DEFAULT_WORKER_MAX_FILE_BYTES, this.maxFileBytes());
+    }
+    return parseEnvBytes(this.env.CLANKER_DRIVE_MAX_FILE_BYTES, DEFAULT_WORKER_MAX_FILE_BYTES, 1024, 500 * 1024 * 1024);
+  }
+
   private maxFileBytes(): number {
     if (!this.hasR2()) return MAX_FILE_BYTES;
-    return parseEnvBytes(this.env.CLANKER_DRIVE_MAX_FILE_BYTES, DEFAULT_MAX_FILE_BYTES, 1024, 500 * 1024 * 1024);
+    if (this.hasDirectR2()) {
+      return parseEnvBytes(
+        this.env.CLANKER_DRIVE_MAX_FILE_BYTES,
+        DEFAULT_DIRECT_MAX_FILE_BYTES,
+        1024,
+        HARD_MAX_DIRECT_FILE_BYTES,
+      );
+    }
+    return parseEnvBytes(this.env.CLANKER_DRIVE_MAX_FILE_BYTES, DEFAULT_WORKER_MAX_FILE_BYTES, 1024, 500 * 1024 * 1024);
+  }
+
+  private directUploadThresholdBytes(): number {
+    return parseEnvBytes(
+      this.env.CLANKER_DRIVE_DIRECT_UPLOAD_THRESHOLD_BYTES,
+      DEFAULT_DIRECT_UPLOAD_THRESHOLD_BYTES,
+      1024,
+      DEFAULT_WORKER_MAX_FILE_BYTES,
+    );
+  }
+
+  private multipartThresholdBytes(): number {
+    return parseEnvBytes(
+      this.env.CLANKER_DRIVE_MULTIPART_THRESHOLD_BYTES,
+      DEFAULT_MULTIPART_THRESHOLD_BYTES,
+      1024,
+      MAX_MULTIPART_PART_SIZE_BYTES,
+    );
+  }
+
+  private multipartPartSizeBytes(): number {
+    const s3 = resolveR2S3Config(this.env);
+    const minPart = s3?.customEndpoint ? 1024 : MIN_MULTIPART_PART_SIZE_BYTES;
+    return parseEnvBytes(
+      this.env.CLANKER_DRIVE_MULTIPART_PART_SIZE_BYTES,
+      DEFAULT_MULTIPART_PART_SIZE_BYTES,
+      minPart,
+      MAX_MULTIPART_PART_SIZE_BYTES,
+    );
   }
 
   private pressureBytes(): number {
@@ -239,6 +315,17 @@ export class ClankerDriveDO extends DurableObject<Env> {
          LIMIT 1`,
         blobKey,
         blobKey,
+      )
+      .toArray()[0];
+    return Boolean(row);
+  }
+
+  private hasActiveUploadSession(blobKey: string, nowMs: number): boolean {
+    const row = this.sql
+      .exec(
+        `SELECT 1 FROM upload_sessions WHERE blob_key = ? AND expires_at > ? LIMIT 1`,
+        blobKey,
+        nowMs,
       )
       .toArray()[0];
     return Boolean(row);
@@ -326,11 +413,35 @@ export class ClankerDriveDO extends DurableObject<Env> {
       }
 
       this.sql.exec(`
+        CREATE TABLE IF NOT EXISTS upload_sessions (
+          upload_id    TEXT PRIMARY KEY,
+          mode         TEXT NOT NULL,
+          r2_upload_id TEXT,
+          path         TEXT NOT NULL,
+          hash         TEXT NOT NULL,
+          blob_key     TEXT NOT NULL,
+          size         INTEGER NOT NULL,
+          content_type TEXT NOT NULL,
+          part_size    INTEGER,
+          total_parts  INTEGER,
+          base_seq     INTEGER,
+          force        INTEGER NOT NULL DEFAULT 0,
+          actor        TEXT NOT NULL,
+          created_at   INTEGER NOT NULL,
+          expires_at   INTEGER NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS idx_files_blob_key
           ON files(blob_key) WHERE blob_key IS NOT NULL;
 
         CREATE INDEX IF NOT EXISTS idx_file_versions_blob_key
           ON file_versions(blob_key) WHERE blob_key IS NOT NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_upload_sessions_blob_key
+          ON upload_sessions(blob_key);
+
+        CREATE INDEX IF NOT EXISTS idx_upload_sessions_expires
+          ON upload_sessions(expires_at);
       `);
 
       this.sql.exec(`INSERT OR IGNORE INTO meta (key, value) VALUES ('seq', '0')`);
@@ -851,7 +962,12 @@ export class ClankerDriveDO extends DurableObject<Env> {
       versions_bytes: number;
       connected_clients: number;
       blob_storage: boolean;
+      direct_upload: boolean;
       inline_max_bytes: number;
+      worker_max_file_bytes: number;
+      direct_upload_threshold_bytes: number;
+      multipart_threshold_bytes: number;
+      multipart_part_size_bytes: number;
       max_file_bytes: number;
       db_size_bytes: number;
     }>
@@ -892,7 +1008,12 @@ export class ClankerDriveDO extends DurableObject<Env> {
         versions_bytes: versionStats.versions_bytes,
         connected_clients: this.ctx.getWebSockets().length,
         blob_storage: this.hasR2(),
+        direct_upload: this.hasDirectR2(),
         inline_max_bytes: this.inlineMaxBytes(),
+        worker_max_file_bytes: this.workerMaxFileBytes(),
+        direct_upload_threshold_bytes: this.directUploadThresholdBytes(),
+        multipart_threshold_bytes: this.multipartThresholdBytes(),
+        multipart_part_size_bytes: this.multipartPartSizeBytes(),
         max_file_bytes: this.maxFileBytes(),
         db_size_bytes: this.sql.databaseSize,
       };
@@ -1203,6 +1324,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
     force?: boolean;
     dedupSkippedPut?: boolean;
     leaseId?: string;
+    deleteUploadId?: string;
     actor: string;
   }): Promise<DoResult<FileRecord & { unchanged?: boolean }>> {
     const now = new Date().toISOString();
@@ -1257,6 +1379,9 @@ export class ClankerDriveDO extends DurableObject<Env> {
           if (baseSeq === 0) {
             if (existing && existing.deleted === 0) {
               if (existing.hash === hash) {
+                if (opts.deleteUploadId) {
+                  this.sql.exec(`DELETE FROM upload_sessions WHERE upload_id = ?`, opts.deleteUploadId);
+                }
                 return { ...toFileRecord(existing), unchanged: true };
               }
               throw new DriveError(409, "conflict", `file '${path}' already exists at seq ${existing.seq}`, {
@@ -1276,6 +1401,9 @@ export class ClankerDriveDO extends DurableObject<Env> {
             }
             if (existing.seq !== baseSeq) {
               if (existing.hash === hash) {
+                if (opts.deleteUploadId) {
+                  this.sql.exec(`DELETE FROM upload_sessions WHERE upload_id = ?`, opts.deleteUploadId);
+                }
                 return { ...toFileRecord(existing), unchanged: true };
               }
               throw new DriveError(
@@ -1288,6 +1416,9 @@ export class ClankerDriveDO extends DurableObject<Env> {
           }
         }
         if (existing && existing.deleted === 0 && existing.hash === hash) {
+          if (opts.deleteUploadId) {
+            this.sql.exec(`DELETE FROM upload_sessions WHERE upload_id = ?`, opts.deleteUploadId);
+          }
           return { ...toFileRecord(existing), unchanged: true };
         }
 
@@ -1328,6 +1459,9 @@ export class ClankerDriveDO extends DurableObject<Env> {
           opts.actor,
         );
         this.setFts(path, "");
+        if (opts.deleteUploadId) {
+          this.sql.exec(`DELETE FROM upload_sessions WHERE upload_id = ?`, opts.deleteUploadId);
+        }
 
         notify = {
           type: "change",
@@ -1803,6 +1937,197 @@ export class ClankerDriveDO extends DurableObject<Env> {
     return res;
   }
 
+  /** Persist a durable direct-upload session and release the temporary in-flight lease. */
+  async saveUploadSession(opts: {
+    uploadId: string;
+    mode: "single" | "multipart";
+    r2UploadId?: string;
+    path: string;
+    hash: string;
+    blobKey: string;
+    size: number;
+    contentType: string;
+    partSize?: number;
+    totalParts?: number;
+    baseSeq?: number;
+    force?: boolean;
+    actor: string;
+    ttlMs: number;
+    leaseId?: string;
+  }): Promise<DoResult<UploadSession>> {
+    const nowMs = Date.now();
+    const expiresAt = nowMs + Math.max(60_000, Math.min(opts.ttlMs, UPLOAD_SESSION_MAX_LIFETIME_MS));
+    const res = this.runResult(() =>
+      this.ctx.storage.transactionSync(() => {
+        this.pruneBlobLocks(nowMs);
+        if (this.gcDeletingBlobs.has(opts.blobKey)) {
+          throw new DriveError(503, "retry_later", "blob is currently undergoing garbage collection; retry shortly");
+        }
+        const totalActiveRow = this.sql
+          .exec(`SELECT COUNT(*) AS cnt FROM upload_sessions WHERE expires_at > ?`, nowMs)
+          .toArray()[0] as { cnt?: number } | undefined;
+        if (Number(totalActiveRow?.cnt ?? 0) >= 256) {
+          throw new DriveError(429, "too_many_uploads", "too many concurrent active upload sessions; retry later");
+        }
+        const actorActiveRow = this.sql
+          .exec(`SELECT COUNT(*) AS cnt FROM upload_sessions WHERE actor = ? AND expires_at > ?`, opts.actor, nowMs)
+          .toArray()[0] as { cnt?: number } | undefined;
+        if (Number(actorActiveRow?.cnt ?? 0) >= 32) {
+          throw new DriveError(429, "too_many_uploads", "too many concurrent active upload sessions for this token");
+        }
+        this.sql.exec(
+          `INSERT INTO upload_sessions (
+             upload_id, mode, r2_upload_id, path, hash, blob_key, size, content_type,
+             part_size, total_parts, base_seq, force, actor, created_at, expires_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          opts.uploadId,
+          opts.mode,
+          opts.r2UploadId ?? null,
+          opts.path,
+          opts.hash.toLowerCase(),
+          opts.blobKey,
+          opts.size,
+          opts.contentType,
+          opts.partSize ?? null,
+          opts.totalParts ?? null,
+          opts.baseSeq ?? null,
+          opts.force ? 1 : 0,
+          opts.actor,
+          nowMs,
+          expiresAt,
+        );
+        return {
+          upload_id: opts.uploadId,
+          mode: opts.mode,
+          r2_upload_id: opts.r2UploadId ?? null,
+          path: opts.path,
+          hash: opts.hash.toLowerCase(),
+          blob_key: opts.blobKey,
+          size: opts.size,
+          content_type: opts.contentType,
+          part_size: opts.partSize ?? null,
+          total_parts: opts.totalParts ?? null,
+          base_seq: opts.baseSeq ?? null,
+          force: Boolean(opts.force),
+          actor: opts.actor,
+          created_at: nowMs,
+          expires_at: expiresAt,
+        };
+      }),
+    );
+    this.removeInFlightLease(opts.blobKey, opts.leaseId);
+    return res;
+  }
+
+  private rowToUploadSession(row: Record<string, unknown>): UploadSession {
+    return {
+      upload_id: String(row.upload_id),
+      mode: row.mode === "multipart" ? "multipart" : "single",
+      r2_upload_id: row.r2_upload_id ? String(row.r2_upload_id) : null,
+      path: String(row.path),
+      hash: String(row.hash),
+      blob_key: String(row.blob_key),
+      size: Number(row.size),
+      content_type: String(row.content_type),
+      part_size: row.part_size !== null && row.part_size !== undefined ? Number(row.part_size) : null,
+      total_parts: row.total_parts !== null && row.total_parts !== undefined ? Number(row.total_parts) : null,
+      base_seq: row.base_seq !== null && row.base_seq !== undefined ? Number(row.base_seq) : null,
+      force: Number(row.force) !== 0,
+      actor: String(row.actor),
+      created_at: Number(row.created_at),
+      expires_at: Number(row.expires_at),
+    };
+  }
+
+  /** Fetch an active upload session, optionally extending its lease TTL (capped at 24h from creation). */
+  async getUploadSession(uploadId: string, extendMs?: number, actor?: string): Promise<DoResult<UploadSession>> {
+    return this.runResult(() => {
+      const row = this.sql
+        .exec(`SELECT * FROM upload_sessions WHERE upload_id = ?`, uploadId)
+        .toArray()[0] as Record<string, unknown> | undefined;
+      if (!row) {
+        throw new DriveError(404, "upload_not_found", `upload session '${uploadId}' not found`);
+      }
+      const sess = this.rowToUploadSession(row);
+      if (actor !== undefined && sess.actor !== actor) {
+        throw new DriveError(403, "forbidden", "upload session belongs to a different token");
+      }
+      const nowMs = Date.now();
+      if (sess.expires_at <= nowMs) {
+        throw new DriveError(410, "upload_expired", `upload session '${uploadId}' has expired`);
+      }
+      if (extendMs && extendMs > 0) {
+        const maxExp = sess.created_at + UPLOAD_SESSION_MAX_LIFETIME_MS;
+        const nextExp = Math.min(maxExp, Math.max(sess.expires_at, nowMs + extendMs));
+        if (nextExp > sess.expires_at) {
+          this.sql.exec(`UPDATE upload_sessions SET expires_at = ? WHERE upload_id = ?`, nextExp, uploadId);
+          sess.expires_at = nextExp;
+        }
+      }
+      return sess;
+    });
+  }
+
+  /** Delete an upload session row (after abort or cron cleanup). */
+  async deleteUploadSession(uploadId: string, actor?: string): Promise<DoResult<{ deleted: boolean; session?: UploadSession }>> {
+    return this.runResult(() => {
+      const row = this.sql
+        .exec(`SELECT * FROM upload_sessions WHERE upload_id = ?`, uploadId)
+        .toArray()[0] as Record<string, unknown> | undefined;
+      if (!row) return { deleted: false };
+      const session = this.rowToUploadSession(row);
+      if (actor !== undefined && session.actor !== actor) {
+        throw new DriveError(403, "forbidden", "upload session belongs to a different token");
+      }
+      this.sql.exec(`DELETE FROM upload_sessions WHERE upload_id = ?`, uploadId);
+      return { deleted: true, session };
+    });
+  }
+
+  /** List expired upload sessions for nightly cron cleanup (aborting orphaned R2 multipart uploads). */
+  async listExpiredUploadSessions(limit = 50): Promise<UploadSession[]> {
+    const nowMs = Date.now();
+    const rows = this.sql
+      .exec(`SELECT * FROM upload_sessions WHERE expires_at <= ? ORDER BY expires_at ASC LIMIT ?`, nowMs, Math.min(100, Math.max(1, limit)))
+      .toArray() as Record<string, unknown>[];
+    return rows.map((r) => this.rowToUploadSession(r));
+  }
+
+  /** Atomically commit a completed direct upload session and delete its upload_sessions row. */
+  async completeUploadSession(opts: {
+    uploadId: string;
+    actor: string;
+  }): Promise<DoResult<FileRecord & { unchanged?: boolean }>> {
+    const row = this.sql
+      .exec(`SELECT * FROM upload_sessions WHERE upload_id = ?`, opts.uploadId)
+      .toArray()[0] as Record<string, unknown> | undefined;
+    if (!row) {
+      return { ok: false, status: 404, code: "upload_not_found", message: `upload session '${opts.uploadId}' not found` };
+    }
+    const sess = this.rowToUploadSession(row);
+    if (sess.actor !== opts.actor) {
+      return { ok: false, status: 403, code: "forbidden", message: "upload session belongs to a different token" };
+    }
+    if (sess.expires_at <= Date.now()) {
+      return { ok: false, status: 410, code: "upload_expired", message: `upload session '${opts.uploadId}' has expired` };
+    }
+    const res = await this.commitBlobFile({
+      path: sess.path,
+      hash: sess.hash,
+      size: sess.size,
+      contentType: sess.content_type,
+      blobKey: sess.blob_key,
+      baseSeq: sess.base_seq ?? undefined,
+      force: sess.force,
+      deleteUploadId: opts.uploadId,
+      actor: opts.actor,
+    });
+    if (!res.ok && res.status === 409) {
+      this.sql.exec(`DELETE FROM upload_sessions WHERE upload_id = ?`, opts.uploadId);
+    }
+    return res;
+  }
+
   /** Mark unreferenced candidate blob keys as GC-deleting so uploads cannot race R2.delete(). */
   async beginBlobGc(candidateKeys: string[]): Promise<{ keys: string[] }> {
     const nowMs = Date.now();
@@ -1810,6 +2135,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
     const toDelete: string[] = [];
     for (const key of candidateKeys) {
       if (this.hasInFlightLease(key)) continue;
+      if (this.hasActiveUploadSession(key, nowMs)) continue;
       if (this.isBlobReferenced(key)) continue;
       this.gcDeletingBlobs.set(key, nowMs + GC_DELETING_TTL_MS);
       toDelete.push(key);

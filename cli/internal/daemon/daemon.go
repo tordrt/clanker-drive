@@ -86,6 +86,7 @@ func Run(ctx context.Context, cfg config.Config, opts Options) error {
 	if err != nil {
 		return err
 	}
+	engine.MaxSyncFileBytes = cfg.EffectiveMaxSyncFileBytes()
 
 	// Acquire sync.lock around each sync pass and reload manifest so concurrent `kb sync`
 	// calls never race or clobber manifest.json.

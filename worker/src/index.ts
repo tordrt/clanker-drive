@@ -1,17 +1,40 @@
 import type { Env } from "./env.d.ts";
 import { authenticate, parseTokens, type Principal } from "./auth.ts";
-import { ClankerDriveDO, type DoResult, type FileRecord } from "./drive-do.ts";
+import { ClankerDriveDO, type DoResult, type FileRecord, type UploadSession } from "./drive-do.ts";
 import { BINARY_SHA256, DRIVE_VERSION, SKILL_MD } from "./bundle.ts";
 import {
   DEFAULT_BINARY_CONTENT_TYPE,
-  DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_DIRECT_MAX_FILE_BYTES,
+  DEFAULT_MULTIPART_PART_SIZE_BYTES,
+  DEFAULT_MULTIPART_THRESHOLD_BYTES,
   DEFAULT_PRESSURE_BYTES,
   DEFAULT_TEXT_CONTENT_TYPE,
+  DEFAULT_WORKER_MAX_FILE_BYTES,
+  DriveError,
   EMPTY_SHA256,
+  HARD_MAX_DIRECT_FILE_BYTES,
+  MAX_MULTIPART_PART_SIZE_BYTES,
+  MIN_MULTIPART_PART_SIZE_BYTES,
+  computeMultipartPlan,
+  isValidSha256Base64,
   isValidSha256Hex,
+  multipartPartLength,
   parseEnvBytes,
   sanitizeContentType,
+  sha256HexToBase64,
 } from "./paths.ts";
+import {
+  type CompletedPartInput,
+  type R2S3Config,
+  presignGetObject,
+  presignPutObject,
+  presignUploadPart,
+  resolveR2S3Config,
+  s3AbortMultipartUpload,
+  s3CompleteMultipartUpload,
+  s3CreateMultipartUpload,
+  s3HeadObject,
+} from "./r2-s3.ts";
 
 export { ClankerDriveDO };
 
@@ -37,11 +60,94 @@ function getStub(env: Env): DurableObjectStub<ClankerDriveDO> {
 
 const MAX_FILE_JSON_BYTES = 3 * 1024 * 1024; // 3 MiB JSON envelope for <=2 MiB content
 const MAX_SMALL_JSON_BYTES = 64 * 1024; // 64 KiB for small control payloads (move, etc.)
+const MAX_UPLOAD_CONTROL_JSON_BYTES = 4 * 1024 * 1024; // 4 MiB for multipart /parts and /complete (up to 10,000 parts)
 const DEFAULT_GC_GRACE_MS = 24 * 60 * 60 * 1000; // 24 hours
 const MAX_GC_LIST_PAGES = 20; // up to 10,000 blobs per nightly run
+const SINGLE_UPLOAD_TTL_MS = 30 * 60 * 1000; // 30 min
+const MULTIPART_UPLOAD_TTL_MS = 2 * 60 * 60 * 1000; // 2 h initial (extended on /parts up to 24 h)
+const PRESIGN_PUT_EXPIRES_S = 30 * 60; // 30 min
+const PRESIGN_GET_EXPIRES_S = 15 * 60; // 15 min
+const MAX_INITIAL_PRESIGNED_PARTS = 64;
+const MAX_PARTS_PER_SIGN_REQ = 128;
+
+function directMaxFileBytes(env: Env): number {
+  return parseEnvBytes(
+    env.CLANKER_DRIVE_MAX_FILE_BYTES,
+    DEFAULT_DIRECT_MAX_FILE_BYTES,
+    1024,
+    HARD_MAX_DIRECT_FILE_BYTES,
+  );
+}
 
 function workerMaxFileBytes(env: Env): number {
-  return parseEnvBytes(env.CLANKER_DRIVE_MAX_FILE_BYTES, DEFAULT_MAX_FILE_BYTES, 1024, 500 * 1024 * 1024);
+  if (resolveR2S3Config(env)) {
+    return Math.min(DEFAULT_WORKER_MAX_FILE_BYTES, directMaxFileBytes(env));
+  }
+  return parseEnvBytes(env.CLANKER_DRIVE_MAX_FILE_BYTES, DEFAULT_WORKER_MAX_FILE_BYTES, 1024, 500 * 1024 * 1024);
+}
+
+function multipartThresholdBytes(env: Env): number {
+  return parseEnvBytes(
+    env.CLANKER_DRIVE_MULTIPART_THRESHOLD_BYTES,
+    DEFAULT_MULTIPART_THRESHOLD_BYTES,
+    1024,
+    MAX_MULTIPART_PART_SIZE_BYTES,
+  );
+}
+
+function multipartPartSizeBytes(env: Env, s3: R2S3Config): number {
+  const minPart = s3.customEndpoint ? 1024 : MIN_MULTIPART_PART_SIZE_BYTES;
+  return parseEnvBytes(
+    env.CLANKER_DRIVE_MULTIPART_PART_SIZE_BYTES,
+    DEFAULT_MULTIPART_PART_SIZE_BYTES,
+    minPart,
+    MAX_MULTIPART_PART_SIZE_BYTES,
+  );
+}
+
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin);
+}
+
+async function headBlob(
+  env: Env,
+  s3: R2S3Config | null,
+  blobKey: string,
+): Promise<{ exists: boolean; size?: number; checksumSha256?: string }> {
+  if (s3?.customEndpoint) {
+    const s3Res = await s3HeadObject(s3, blobKey);
+    if (s3Res.exists) return s3Res;
+    if (env.DRIVE_BUCKET) {
+      const r2Head = await env.DRIVE_BUCKET.head(blobKey);
+      if (r2Head) {
+        return {
+          exists: true,
+          size: r2Head.size,
+          checksumSha256: r2Head.checksums?.sha256 ? arrayBufferToBase64(r2Head.checksums.sha256) : undefined,
+        };
+      }
+    }
+    return { exists: false };
+  }
+  if (env.DRIVE_BUCKET) {
+    const r2Head = await env.DRIVE_BUCKET.head(blobKey);
+    if (r2Head) {
+      return {
+        exists: true,
+        size: r2Head.size,
+        checksumSha256: r2Head.checksums?.sha256 ? arrayBufferToBase64(r2Head.checksums.sha256) : undefined,
+      };
+    }
+  }
+  if (s3) {
+    return s3HeadObject(s3, blobKey);
+  }
+  return { exists: false };
 }
 
 function workerSoftOffloadBytes(env: Env): number {
@@ -447,6 +553,7 @@ async function runMaintenanceAndBackup(
 ): Promise<{
   pruned_versions: number;
   offloaded_versions: number;
+  aborted_uploads: number;
   gc_blobs_scanned: number;
   gc_blobs_deleted: number;
   backed_up: boolean;
@@ -458,8 +565,33 @@ async function runMaintenanceAndBackup(
   const { pruned } = await stub.pruneVersions();
 
   let offloadedVersions = 0;
+  let abortedUploads = 0;
   let gcScanned = 0;
   let gcDeleted = 0;
+
+  // 0. Abort expired direct/multipart upload sessions so R2 doesn't retain orphaned multipart parts.
+  const s3Cfg = resolveR2S3Config(env);
+  for (let batch = 0; batch < 5; batch++) {
+    const expiredSessions = await stub.listExpiredUploadSessions(100);
+    if (expiredSessions.length === 0) break;
+    let progressed = 0;
+    for (const sess of expiredSessions) {
+      if (sess.mode === "multipart" && sess.r2_upload_id && s3Cfg) {
+        try {
+          await s3AbortMultipartUpload(s3Cfg, { key: sess.blob_key, uploadId: sess.r2_upload_id });
+          abortedUploads++;
+        } catch {
+          // Leave row for retry on next maintenance pass if R2 abort transiently failed.
+          continue;
+        }
+      }
+      const del = await stub.deleteUploadSession(sess.upload_id).catch(() => null);
+      if (del && del.ok && del.data.deleted) {
+        progressed++;
+      }
+    }
+    if (progressed === 0 || expiredSessions.length < 100) break;
+  }
 
   // 1. Offload old inline file_versions to R2 if DO SQLite is approaching pressure threshold.
   if (env.DRIVE_BUCKET) {
@@ -526,6 +658,7 @@ async function runMaintenanceAndBackup(
     return {
       pruned_versions: pruned,
       offloaded_versions: offloadedVersions,
+      aborted_uploads: abortedUploads,
       gc_blobs_scanned: gcScanned,
       gc_blobs_deleted: gcDeleted,
       backed_up: false,
@@ -542,6 +675,7 @@ async function runMaintenanceAndBackup(
     return {
       pruned_versions: pruned,
       offloaded_versions: offloadedVersions,
+      aborted_uploads: abortedUploads,
       gc_blobs_scanned: gcScanned,
       gc_blobs_deleted: gcDeleted,
       backed_up: true,
@@ -612,6 +746,7 @@ async function runMaintenanceAndBackup(
   return {
     pruned_versions: pruned,
     offloaded_versions: offloadedVersions,
+    aborted_uploads: abortedUploads,
     gc_blobs_scanned: gcScanned,
     gc_blobs_deleted: gcDeleted,
     backed_up: true,
@@ -735,6 +870,32 @@ export default {
       const res = await stub.getFile({ path });
       if (!res.ok || !raw) return fromDo(res);
       return streamRawFileResponse(env, res.data);
+    }
+
+    if (method === "POST" && pathname.startsWith("/v1/blob/") && pathname.endsWith("/presign-get")) {
+      if (!env.DRIVE_BUCKET) {
+        return errResp(503, "blob_storage_not_configured", "R2 blob storage (DRIVE_BUCKET) is not configured");
+      }
+      const s3 = resolveR2S3Config(env);
+      if (!s3) {
+        return errResp(501, "direct_upload_not_configured", "R2 S3 credentials are not configured for presigned URLs");
+      }
+      const rawHash = pathname.slice("/v1/blob/".length, -"/presign-get".length);
+      if (!isValidSha256Hex(rawHash)) {
+        return errResp(400, "invalid_hash", "blob hash must be a 64-character hex SHA-256");
+      }
+      const hash = rawHash.toLowerCase();
+      const blobKey = `blobs/${hash}`;
+      const head = await headBlob(env, s3, blobKey);
+      if (!head.exists) {
+        return errResp(404, "blob_not_found", `blob '${hash}' not found`);
+      }
+      const signed = await presignGetObject(s3, { key: blobKey, expiresSeconds: PRESIGN_GET_EXPIRES_S });
+      return jsonResp({
+        ...signed,
+        hash,
+        size: head.size ?? -1,
+      });
     }
 
     if (method === "GET" && pathname.startsWith("/v1/blob/")) {
@@ -920,6 +1081,362 @@ export default {
       }
     }
 
+    if (method === "POST" && pathname === "/v1/uploads/init") {
+      const denied = requireWrite(principal);
+      if (denied) return denied;
+      if (!env.DRIVE_BUCKET) {
+        return errResp(501, "blob_storage_not_configured", "R2 blob storage (DRIVE_BUCKET) is not configured");
+      }
+      const s3 = resolveR2S3Config(env);
+      if (!s3) {
+        return errResp(501, "direct_upload_not_configured", "R2 S3 credentials are not configured for direct uploads");
+      }
+      const body = await readJsonBody(request, MAX_SMALL_JSON_BYTES);
+      if (body instanceof Response) return body;
+
+      const baseSeq = parseNonNegSafeInt(body.base_seq);
+      const size = parseNonNegSafeInt(body.size);
+      if (!baseSeq.ok || !size.ok || size.value === undefined) {
+        return errResp(400, "invalid_param", "size and base_seq must be non-negative integers");
+      }
+      const sizeBytes = size.value;
+      const maxBytes = directMaxFileBytes(env);
+      if (sizeBytes > maxBytes) {
+        return errResp(413, "file_too_large", `file exceeds ${maxBytes} bytes (${size.value} bytes)`, {
+          size: size.value,
+          max_bytes: maxBytes,
+        });
+      }
+      if (!isValidSha256Hex(body.hash)) {
+        return errResp(400, "invalid_hash", "hash must be a 64-character hex SHA-256");
+      }
+      const hash = body.hash.toLowerCase();
+      const contentType = sanitizeContentType(
+        typeof body.content_type === "string" ? body.content_type : undefined,
+        DEFAULT_BINARY_CONTENT_TYPE,
+      );
+      const force = body.force === true;
+
+      const pre = await stub.preflightBlobPut({
+        path: body.path as string,
+        hash,
+        size: size.value,
+        baseSeq: baseSeq.value,
+        force,
+      });
+      if (!pre.ok) return fromDo(pre);
+      if (pre.data.status === "unchanged") {
+        return jsonResp({ status: "unchanged", file: { ...pre.data.file, unchanged: true } });
+      }
+
+      const blobKey = pre.data.blob_key;
+      const leaseId = pre.data.lease_id;
+      let leaseHandled = false;
+      try {
+        // Check whether blobs/<hash> already exists in R2.
+        // - If already referenced and size matches: 0-byte dedup commit.
+        // - If already exists with a different size: fail closed so an existing content-addressed blob is never overwritten.
+        const head = await headBlob(env, s3, blobKey);
+        if (head.exists && head.size !== sizeBytes) {
+          return errResp(400, "hash_mismatch", `existing blob size ${head.size ?? -1} does not match requested size ${sizeBytes}`);
+        }
+        if (pre.data.blob_referenced && head.exists && head.size === sizeBytes) {
+          leaseHandled = true;
+          const committed = await stub.commitBlobFile({
+            path: pre.data.path,
+            hash,
+            size: sizeBytes,
+            contentType,
+            blobKey,
+            baseSeq: baseSeq.value,
+            force,
+            dedupSkippedPut: true,
+            leaseId,
+            actor: principal.label,
+          });
+          if (!committed.ok) return fromDo(committed);
+          return jsonResp({ status: "committed", file: committed.data });
+        }
+
+        const mpThreshold = multipartThresholdBytes(env);
+        let mode: "single" | "multipart" =
+          body.mode === "multipart" || sizeBytes > mpThreshold || sizeBytes > MAX_MULTIPART_PART_SIZE_BYTES
+            ? "multipart"
+            : "single";
+        if (sizeBytes === 0) {
+          mode = "single";
+        }
+        const uploadId = crypto.randomUUID();
+
+        if (mode === "single") {
+          const saved = await stub.saveUploadSession({
+            uploadId,
+            mode: "single",
+            path: pre.data.path,
+            hash,
+            blobKey,
+            size: sizeBytes,
+            contentType,
+            baseSeq: baseSeq.value,
+            force,
+            actor: principal.label,
+            ttlMs: SINGLE_UPLOAD_TTL_MS,
+            leaseId,
+          });
+          leaseHandled = true;
+          if (!saved.ok) return fromDo(saved);
+          const signed = await presignPutObject(s3, {
+            key: blobKey,
+            contentLength: sizeBytes,
+            contentType,
+            sha256Base64: sha256HexToBase64(hash),
+            expiresSeconds: PRESIGN_PUT_EXPIRES_S,
+          });
+          return jsonResp({
+            status: "upload",
+            mode: "single",
+            upload_id: uploadId,
+            blob_key: blobKey,
+            ...signed,
+          });
+        }
+
+        // Multipart mode
+        const minPart = s3.customEndpoint ? 1024 : MIN_MULTIPART_PART_SIZE_BYTES;
+        let plan: { partSize: number; totalParts: number };
+        try {
+          plan = computeMultipartPlan(size.value, multipartPartSizeBytes(env, s3), minPart);
+        } catch (err) {
+          if (err instanceof DriveError) {
+            return errResp(err.status, err.code, err.message, err.details);
+          }
+          throw err;
+        }
+
+        // Validate optional initial part signing requests before creating the R2 multipart upload.
+        const initialPartsReq: { partNumber: number; sha256Base64: string }[] = [];
+        if (Array.isArray(body.parts)) {
+          if (body.parts.length > MAX_INITIAL_PRESIGNED_PARTS) {
+            return errResp(400, "too_many_parts", `at most ${MAX_INITIAL_PRESIGNED_PARTS} parts may be presigned in /init`);
+          }
+          for (const p of body.parts) {
+            const pn = parseNonNegSafeInt((p as Record<string, unknown>)?.part_number);
+            const sha = (p as Record<string, unknown>)?.sha256_b64;
+            if (!pn.ok || !pn.value || pn.value < 1 || pn.value > plan.totalParts || !isValidSha256Base64(sha)) {
+              return errResp(400, "invalid_part", "each part must have valid part_number (1..total_parts) and base64 sha256_b64");
+            }
+            initialPartsReq.push({ partNumber: pn.value, sha256Base64: sha });
+          }
+        }
+
+        const { uploadId: r2UploadId } = await s3CreateMultipartUpload(s3, { key: blobKey, contentType });
+        let saved: DoResult<UploadSession>;
+        try {
+          saved = await stub.saveUploadSession({
+            uploadId,
+            mode: "multipart",
+            r2UploadId,
+            path: pre.data.path,
+            hash,
+            blobKey,
+            size: sizeBytes,
+            contentType,
+            partSize: plan.partSize,
+            totalParts: plan.totalParts,
+            baseSeq: baseSeq.value,
+            force,
+            actor: principal.label,
+            ttlMs: MULTIPART_UPLOAD_TTL_MS,
+            leaseId,
+          });
+          leaseHandled = true;
+        } catch (err) {
+          await s3AbortMultipartUpload(s3, { key: blobKey, uploadId: r2UploadId }).catch(() => {});
+          throw err;
+        }
+        if (!saved.ok) {
+          await s3AbortMultipartUpload(s3, { key: blobKey, uploadId: r2UploadId }).catch(() => {});
+          return fromDo(saved);
+        }
+
+        const signedParts = await Promise.all(
+          initialPartsReq.map(async (p) => {
+            const partLen = multipartPartLength(sizeBytes, plan.partSize, p.partNumber, plan.totalParts);
+            const signed = await presignUploadPart(s3, {
+              key: blobKey,
+              uploadId: r2UploadId,
+              partNumber: p.partNumber,
+              contentLength: partLen,
+              sha256Base64: p.sha256Base64,
+              expiresSeconds: PRESIGN_PUT_EXPIRES_S,
+            });
+            return { part_number: p.partNumber, ...signed };
+          }),
+        );
+
+        return jsonResp({
+          status: "upload",
+          mode: "multipart",
+          upload_id: uploadId,
+          blob_key: blobKey,
+          part_size: plan.partSize,
+          total_parts: plan.totalParts,
+          parts: signedParts,
+          expires_at: new Date(saved.data.expires_at).toISOString(),
+        });
+      } finally {
+        if (leaseId && !leaseHandled) {
+          await stub.releaseBlobLease(blobKey, leaseId).catch(() => {});
+        }
+      }
+    }
+
+    if (method === "POST" && pathname.startsWith("/v1/uploads/") && pathname.endsWith("/parts")) {
+      const denied = requireWrite(principal);
+      if (denied) return denied;
+      const s3 = resolveR2S3Config(env);
+      if (!s3) {
+        return errResp(501, "direct_upload_not_configured", "R2 S3 credentials are not configured");
+      }
+      const uploadId = pathname.slice("/v1/uploads/".length, -"/parts".length);
+      if (!uploadId || uploadId.includes("/")) {
+        return errResp(400, "invalid_upload_id", "invalid upload_id");
+      }
+      const body = await readJsonBody(request, MAX_SMALL_JSON_BYTES);
+      if (body instanceof Response) return body;
+      if (!Array.isArray(body.parts) || body.parts.length === 0 || body.parts.length > MAX_PARTS_PER_SIGN_REQ) {
+        return errResp(400, "invalid_parts", `parts must be a non-empty array of at most ${MAX_PARTS_PER_SIGN_REQ} items`);
+      }
+
+      const sessRes = await stub.getUploadSession(uploadId, MULTIPART_UPLOAD_TTL_MS, principal.label);
+      if (!sessRes.ok) return fromDo(sessRes);
+      const sess = sessRes.data;
+      if (sess.mode !== "multipart" || !sess.r2_upload_id || !sess.part_size || !sess.total_parts) {
+        return errResp(400, "not_multipart", "upload session is not a multipart upload");
+      }
+
+      const parsedParts: { partNumber: number; sha256Base64: string }[] = [];
+      for (const p of body.parts) {
+        const pn = parseNonNegSafeInt((p as Record<string, unknown>)?.part_number);
+        const sha = (p as Record<string, unknown>)?.sha256_b64;
+        if (!pn.ok || !pn.value || pn.value < 1 || pn.value > sess.total_parts || !isValidSha256Base64(sha)) {
+          return errResp(400, "invalid_part", `each part must have part_number in 1..${sess.total_parts} and valid base64 sha256_b64`);
+        }
+        parsedParts.push({ partNumber: pn.value, sha256Base64: sha });
+      }
+
+      const signedParts = await Promise.all(
+        parsedParts.map(async (p) => {
+          const partLen = multipartPartLength(sess.size, sess.part_size!, p.partNumber, sess.total_parts!);
+          const signed = await presignUploadPart(s3, {
+            key: sess.blob_key,
+            uploadId: sess.r2_upload_id!,
+            partNumber: p.partNumber,
+            contentLength: partLen,
+            sha256Base64: p.sha256Base64,
+            expiresSeconds: PRESIGN_PUT_EXPIRES_S,
+          });
+          return { part_number: p.partNumber, ...signed };
+        }),
+      );
+
+      return jsonResp({
+        upload_id: uploadId,
+        parts: signedParts,
+        expires_at: new Date(sess.expires_at).toISOString(),
+      });
+    }
+
+    if (method === "POST" && pathname.startsWith("/v1/uploads/") && pathname.endsWith("/complete")) {
+      const denied = requireWrite(principal);
+      if (denied) return denied;
+      const s3 = resolveR2S3Config(env);
+      if (!s3) {
+        return errResp(501, "direct_upload_not_configured", "R2 S3 credentials are not configured");
+      }
+      const uploadId = pathname.slice("/v1/uploads/".length, -"/complete".length);
+      if (!uploadId || uploadId.includes("/")) {
+        return errResp(400, "invalid_upload_id", "invalid upload_id");
+      }
+      const body = await readJsonBody(request, MAX_UPLOAD_CONTROL_JSON_BYTES);
+      if (body instanceof Response) return body;
+
+      const sessRes = await stub.getUploadSession(uploadId, 10 * 60 * 1000, principal.label);
+      if (!sessRes.ok) return fromDo(sessRes);
+      const sess = sessRes.data;
+
+      if (sess.mode === "single") {
+        const head = await headBlob(env, s3, sess.blob_key);
+        if (!head.exists) {
+          return errResp(400, "blob_not_uploaded", "blob not found in R2; upload to presigned URL before completing");
+        }
+        if (head.size !== sess.size) {
+          return errResp(400, "size_mismatch", `uploaded blob size ${head.size} does not match expected ${sess.size}`);
+        }
+        const expectedB64 = sha256HexToBase64(sess.hash);
+        if (!head.checksumSha256 || head.checksumSha256 !== expectedB64) {
+          return errResp(400, "hash_mismatch", "uploaded blob SHA-256 does not match expected hash");
+        }
+      } else {
+        if (!sess.r2_upload_id || !sess.total_parts) {
+          return errResp(500, "invalid_session", "multipart upload session missing r2_upload_id");
+        }
+        if (!Array.isArray(body.parts) || body.parts.length !== sess.total_parts) {
+          return errResp(400, "invalid_parts", `expected exactly ${sess.total_parts} completed parts`);
+        }
+        const seenParts = new Set<number>();
+        const completedParts: CompletedPartInput[] = [];
+        for (const p of body.parts) {
+          const rec = p as Record<string, unknown>;
+          const pn = parseNonNegSafeInt(rec?.part_number);
+          const etag = typeof rec?.etag === "string" ? rec.etag.trim() : "";
+          const sha = rec?.sha256_b64;
+          if (!pn.ok || !pn.value || pn.value < 1 || pn.value > sess.total_parts || seenParts.has(pn.value)) {
+            return errResp(400, "invalid_parts", `duplicate or out-of-range part_number (expected 1..${sess.total_parts})`);
+          }
+          if (!etag || etag.length > 256 || !/^[\x20-\x7e]+$/.test(etag) || !isValidSha256Base64(sha)) {
+            return errResp(400, "invalid_parts", "each completed part must include valid etag and base64 sha256_b64");
+          }
+          seenParts.add(pn.value);
+          completedParts.push({ partNumber: pn.value, etag, checksumSha256: sha });
+        }
+        try {
+          await s3CompleteMultipartUpload(s3, {
+            key: sess.blob_key,
+            uploadId: sess.r2_upload_id,
+            parts: completedParts,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "multipart completion failed";
+          return errResp(400, "multipart_complete_failed", msg);
+        }
+        const head = await headBlob(env, s3, sess.blob_key);
+        if (!head.exists || head.size !== sess.size) {
+          return errResp(400, "size_mismatch", `assembled multipart object size ${head.size ?? -1} does not match expected ${sess.size}`);
+        }
+      }
+
+      const committed = await stub.completeUploadSession({ uploadId, actor: principal.label });
+      return fromDo(committed);
+    }
+
+    if (method === "POST" && pathname.startsWith("/v1/uploads/") && pathname.endsWith("/abort")) {
+      const denied = requireWrite(principal);
+      if (denied) return denied;
+      const uploadId = pathname.slice("/v1/uploads/".length, -"/abort".length);
+      if (!uploadId || uploadId.includes("/")) {
+        return errResp(400, "invalid_upload_id", "invalid upload_id");
+      }
+      const delRes = await stub.deleteUploadSession(uploadId, principal.label);
+      if (!delRes.ok) return fromDo(delRes);
+      const session = delRes.data.session;
+      const s3 = resolveR2S3Config(env);
+      if (session && session.mode === "multipart" && session.r2_upload_id && s3) {
+        await s3AbortMultipartUpload(s3, { key: session.blob_key, uploadId: session.r2_upload_id }).catch(() => {});
+      }
+      return jsonResp({ aborted: true, upload_id: uploadId });
+    }
+
     if (method === "POST" && pathname === "/v1/file/commit") {
       const denied = requireWrite(principal);
       if (denied) return denied;
@@ -956,8 +1473,9 @@ export default {
       if (!pre.data.blob_referenced) {
         return errResp(404, "blob_missing", "blob is not referenced; upload bytes via PUT /v1/file/raw");
       }
-      const head = await env.DRIVE_BUCKET.head(pre.data.blob_key);
-      if (!head || head.size !== size.value) {
+      const s3 = resolveR2S3Config(env);
+      const head = await headBlob(env, s3, pre.data.blob_key);
+      if (!head.exists || head.size !== size.value) {
         return errResp(404, "blob_missing", "blob not found in R2; upload bytes via PUT /v1/file/raw");
       }
       const committed = await stub.commitBlobFile({
@@ -1034,8 +1552,8 @@ export default {
         if (!env.DRIVE_BUCKET || !ver.blob_key) {
           return errResp(503, "blob_storage_not_configured", "R2 blob storage (DRIVE_BUCKET) is not configured");
         }
-        const head = await env.DRIVE_BUCKET.head(ver.blob_key);
-        if (!head) {
+        const head = await headBlob(env, resolveR2S3Config(env), ver.blob_key);
+        if (!head.exists) {
           return errResp(410, "blob_gone", `historical blob '${ver.blob_key}' is no longer present in R2`);
         }
       }

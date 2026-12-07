@@ -86,11 +86,14 @@ npx wrangler secret put CLANKER_DRIVE_TOKENS
 # 2. Optional: pin the Durable Object near you (set before the first request creates it):
 #    edit wrangler.toml [vars] CLANKER_DRIVE_LOCATION_HINT = "weur"  # wnam|enam|sam|weur|eeur|apac|oc|afr|me
 
-# 3. Optional: R2 blob storage for arbitrary binaries & large files (up to 95 MiB)
+# 3. Optional: R2 blob storage for arbitrary binaries & large files (up to 95 MiB zero-config, or 50 GiB+ direct R2)
 #    npx wrangler r2 bucket create clanker-drive-blobs
 #    uncomment [[r2_buckets]] (binding = "DRIVE_BUCKET") in wrangler.toml
-#    (Optional tuning vars in wrangler.toml: CLANKER_DRIVE_INLINE_MAX_BYTES,
-#     CLANKER_DRIVE_MAX_FILE_BYTES, CLANKER_DRIVE_PRESSURE_BYTES)
+#    For direct presigned/multipart transfers (> 95 MiB, up to 50 GiB+ default):
+#      set CLANKER_DRIVE_R2_ACCOUNT_ID and CLANKER_DRIVE_R2_BUCKET_NAME in wrangler.toml
+#      npx wrangler secret put CLANKER_DRIVE_R2_ACCESS_KEY_ID
+#      npx wrangler secret put CLANKER_DRIVE_R2_SECRET_ACCESS_KEY
+#      (Recommended: add a 2-day AbortIncompleteMultipartUpload lifecycle rule on clanker-drive-blobs)
 
 # 4. Optional: nightly R2 NDJSON backups (inline text + R2 blob_key metadata pointers)
 #    npx wrangler r2 bucket create clanker-drive-backups
@@ -128,7 +131,7 @@ The installer detects your OS/arch, downloads `/bin/<os>-<arch>` (verified via `
 - **Notify-only WebSocket + HTTP/2 sync:** WebSocket Hibernation carries only tiny ~100-byte `{type: "change", seq, ...}` hints (keeping idle DO cost ~$0); actual pulls use byte-paginated `GET /v1/changes?since=` and pushes use HTTP `PUT`/`DELETE`/`POST` over HTTP/2.
 - **Lossless conflicts:** If two machines edit the same file while offline, the local copy is saved to `<stem>.conflict-<device>-<YYYYMMDD-HHMMSS>-<hash6><ext>` (synced to all devices) and the canonical remote version is applied. All historical versions are also kept in `file_versions` (30-day + min 50 versions/path retention).
 - **Cross-OS safety:** UTF-8 NFC path normalization, case-insensitive live path uniqueness (supporting case-only `clanker-drive mv`), file-vs-directory prefix exclusion, and Windows reserved-name/character checks prevent macOS APFS ↔ Linux ext4 ↔ Windows NTFS collisions.
-- **Ignored & skipped (`.clankerignore`):** Ignore rules live in a synced, `.gitignore`-style `.clankerignore` at the drive root (seeded on `clanker-drive init` for fresh drives with `.obsidian/`, `.DS_Store`, `Thumbs.db`, `.Spotlight-V100`, `.Trashes`, `.#*`, `*.swp`, `*.swo`, `*.tmp`, `*~`). Edit or empty `.clankerignore` to override defaults (`.git/` and internal `.cd-tmp-*` temp files are always hard-ignored for safety). Symlinks and files exceeding `MAX_FILE_BYTES` (95 MiB with R2, or non-UTF-8 / > 2 MiB when `DRIVE_BUCKET` is not bound) are skipped cleanly and surfaced in `clanker-drive status`.
+- **Ignored & skipped (`.clankerignore` & per-device cap):** Ignore rules live in a synced, `.gitignore`-style `.clankerignore` at the drive root (seeded on `clanker-drive init` for fresh drives with `.obsidian/`, `.DS_Store`, `Thumbs.db`, `.Spotlight-V100`, `.Trashes`, `.#*`, `*.swp`, `*.swo`, `*.tmp`, `*~`). Edit or empty `.clankerignore` to override defaults (`.git/` and internal `.cd-tmp-*` temp files are always hard-ignored for safety). By default, daemon auto-sync caps per-device downloads/uploads at `256 MiB` (`max_sync_file_bytes` in `config.json` or `CLANKER_DRIVE_MAX_SYNC_FILE_BYTES`, set `0` for unlimited) while stateless `clanker-drive read --out` / `write --file` supports the server's full `max_file_bytes` (up to 50 GiB+ with direct R2). Symlinks and oversized files are skipped cleanly and surfaced in `clanker-drive status`.
 
 ## CLI
 
@@ -170,9 +173,11 @@ All routes require `Authorization: Bearer <token>`; authenticated responses carr
 | `GET /v1/files?prefix=` | ro | List live files |
 | `GET /v1/file?path=[&raw=1]` | ro | Read file metadata/content (`raw=1` streams raw bytes) |
 | `GET /v1/blob/:hash` | ro | Zero-copy stream of content-addressed R2 blob |
+| `POST /v1/blob/:hash/presign-get` | ro | Short-lived SigV4 presigned R2 GET URL (supports HTTP `Range` resume) |
 | `PUT /v1/file` | rw | Create/replace UTF-8 text `{path, content, base_seq?, force?}` |
-| `PUT /v1/file/raw?path=` | rw | Streaming upload to R2 (`Content-Length` + `X-Clanker-Drive-SHA256`) |
+| `PUT /v1/file/raw?path=` | rw | Streaming upload to R2 (`Content-Length` + `X-Clanker-Drive-SHA256`, `<= 95 MiB`) |
 | `POST /v1/file/commit` | rw | 0-byte dedup commit when R2 blob already exists |
+| `POST /v1/uploads/init`, `/:id/parts`, `/:id/complete`, `/:id/abort` | rw | Direct-to-R2 Single Presigned PUT & parallel resumable Multipart uploads (`> 95 MiB`, up to 50 GiB+) |
 | `PATCH /v1/file` | rw | Unique string replace `{path, old_str, new_str, base_seq?}` (inline text) |
 | `POST /v1/restore` | rw | Server-side restore `{path, seq}` (inline or R2) |
 | `DELETE /v1/file?path=&base_seq=&force=` | rw | Soft-delete (tombstone) |

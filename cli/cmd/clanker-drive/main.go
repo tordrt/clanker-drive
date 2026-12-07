@@ -321,7 +321,7 @@ func main() {
 		maybeHintUpgrade(api)
 	case "write", "put":
 		api := requireAuth(cfg)
-		cmdWrite(ctx, api, rest, globalJSON)
+		cmdWrite(ctx, cfg, api, rest, globalJSON)
 		maybeHintUpgrade(api)
 	case "patch":
 		api := requireAuth(cfg)
@@ -378,10 +378,11 @@ func cmdInit(cfg config.Config, args []string, globalJSON bool) {
 		die(err)
 	}
 	next := config.Config{
-		URL:    strings.TrimRight(*urlFlag, "/"),
-		Token:  *tokenFlag,
-		Dir:    config.ExpandHome(*dirFlag),
-		Device: config.SanitizeDevice(*deviceFlag),
+		URL:              strings.TrimRight(*urlFlag, "/"),
+		Token:            *tokenFlag,
+		Dir:              config.ExpandHome(*dirFlag),
+		Device:           config.SanitizeDevice(*deviceFlag),
+		MaxSyncFileBytes: cfg.MaxSyncFileBytes,
 	}
 	if err := config.Save(next); err != nil {
 		die(err)
@@ -458,6 +459,7 @@ func cmdSync(ctx context.Context, cfg config.Config, api *client.Client, jsonOut
 	if err != nil {
 		die(err)
 	}
+	engine.MaxSyncFileBytes = cfg.EffectiveMaxSyncFileBytes()
 	sum, err := engine.SyncAllLocked(ctx)
 	if err != nil {
 		die(err)
@@ -616,7 +618,11 @@ func cmdStatus(ctx context.Context, cfg config.Config, jsonOut bool) {
 	if serverHealth != nil {
 		blobInfo := "blobs: disabled (UTF-8 <= 2 MiB)"
 		if serverHealth.BlobStorage {
-			blobInfo = fmt.Sprintf("blobs: enabled (max %s)", humanBytes(serverHealth.MaxFileBytes))
+			if serverHealth.DirectUpload {
+				blobInfo = fmt.Sprintf("blobs: direct R2 (max %s)", humanBytes(serverHealth.MaxFileBytes))
+			} else {
+				blobInfo = fmt.Sprintf("blobs: enabled (max %s)", humanBytes(serverHealth.MaxFileBytes))
+			}
 		}
 		fmt.Printf("server: ok | %d live files (%d inline, %d r2), seq %d, %s, %d versions, %d ws clients | %s | DO SQLite: %s\n",
 			serverHealth.LiveFiles, serverHealth.InlineFiles, serverHealth.R2Files,
@@ -727,7 +733,9 @@ func cmdRead(ctx context.Context, api *client.Client, args []string, globalJSON 
 	if !isLikelyTextContentType(rec.ContentType) && isStdoutTTY() {
 		die(fmt.Errorf("binary file (%s, %s); pass --out <file> or redirect stdout", rec.ContentType, humanBytes(rec.Size)))
 	}
-	n, actualHash, err := api.DownloadBlob(ctx, rec.Hash, os.Stdout, kbsync.MaxDownloadBytes)
+	caps, _ := api.Capabilities(ctx)
+	maxDown := max(caps.MaxFileBytes, rec.Size)
+	n, actualHash, err := api.DownloadBlob(ctx, rec.Hash, os.Stdout, maxDown)
 	if err != nil {
 		die(err)
 	}
@@ -753,8 +761,72 @@ func writeRecordToFile(ctx context.Context, api *client.Client, rec client.FileR
 			return err
 		})
 	}
+	caps, _ := api.Capabilities(ctx)
+	maxDown := max(caps.MaxFileBytes, rec.Size)
+	if caps.DirectUpload && rec.Size > caps.DirectUploadThresholdBytes {
+		hashLower := strings.ToLower(rec.Hash)
+		if len(hashLower) != 64 {
+			return fmt.Errorf("invalid blob sha256 hash %q", rec.Hash)
+		}
+		for i := 0; i < len(hashLower); i++ {
+			c := hashLower[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+				return fmt.Errorf("invalid blob sha256 hash %q", rec.Hash)
+			}
+		}
+		dir := filepath.Dir(outPath)
+		if dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return err
+			}
+		}
+		nameTag := kbsync.SHA256Hex([]byte(filepath.Base(outPath)))[:8]
+		stagePath := filepath.Join(dir, ".cd-tmp-dl-"+hashLower[:16]+"-"+nameTag+".part")
+		if existingInfo, lErr := os.Lstat(stagePath); lErr == nil {
+			if existingInfo.Mode()&os.ModeSymlink != 0 || !existingInfo.Mode().IsRegular() {
+				return fmt.Errorf("refusing to write resumable staging file through symlink/non-regular %q", stagePath)
+			}
+		} else if !errors.Is(lErr, os.ErrNotExist) {
+			return lErr
+		}
+		f, err := os.OpenFile(stagePath, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return err
+		}
+		lstatInfo, lErr := os.Lstat(stagePath)
+		fstatInfo, fErr := f.Stat()
+		if lErr != nil || fErr != nil || lstatInfo.Mode()&os.ModeSymlink != 0 || !fstatInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fstatInfo) {
+			_ = f.Close()
+			return fmt.Errorf("refusing to write resumable staging file through changed/symlink %q", stagePath)
+		}
+		n, actualHash, dlErr := api.DownloadBlobResumable(ctx, hashLower, rec.Size, f, true, maxDown)
+		if dlErr != nil {
+			_ = f.Close()
+			var apiErr *client.APIError
+			if errors.As(dlErr, &apiErr) && (apiErr.Status == 404 || apiErr.Status == 410) {
+				_ = os.Remove(stagePath)
+			}
+			return dlErr
+		}
+		if !strings.EqualFold(hashLower, actualHash) {
+			_ = f.Close()
+			return fmt.Errorf("sha256 mismatch (expected %s, got %s)", rec.Hash, actualHash)
+		}
+		if rec.Size >= 0 && n != rec.Size {
+			_ = f.Close()
+			return fmt.Errorf("size mismatch (expected %d, got %d)", rec.Size, n)
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		return os.Rename(stagePath, outPath)
+	}
 	return writeStreamToFileAtomic(outPath, func(w io.Writer) error {
-		n, actualHash, err := api.DownloadBlob(ctx, rec.Hash, w, kbsync.MaxDownloadBytes)
+		n, actualHash, err := api.DownloadBlob(ctx, rec.Hash, w, maxDown)
 		if err != nil {
 			return err
 		}
@@ -785,7 +857,13 @@ func (w *writeInput) cleanup() {
 	}
 }
 
-func prepareWriteInput(remotePath, localFile, explicitCT string) (*writeInput, error) {
+func prepareWriteInput(remotePath, localFile, explicitCT, spoolDir string, maxFileBytes, inlineMaxBytes int64) (*writeInput, error) {
+	if maxFileBytes <= 0 {
+		maxFileBytes = kbsync.MaxFileBytes
+	}
+	if inlineMaxBytes <= 0 {
+		inlineMaxBytes = kbsync.InlineMaxBytes
+	}
 	// If localFile is a regular file, hash it directly from disk in O(1) RAM.
 	if localFile != "" {
 		info, err := os.Stat(localFile)
@@ -793,8 +871,8 @@ func prepareWriteInput(remotePath, localFile, explicitCT string) (*writeInput, e
 			return nil, err
 		}
 		if info.Mode().IsRegular() {
-			if info.Size() > kbsync.MaxFileBytes {
-				return nil, fmt.Errorf("input exceeds maximum file size (%d bytes)", kbsync.MaxFileBytes)
+			if info.Size() > maxFileBytes {
+				return nil, fmt.Errorf("input exceeds maximum file size (%d bytes)", maxFileBytes)
 			}
 			f, err := os.Open(localFile)
 			if err != nil {
@@ -812,8 +890,8 @@ func prepareWriteInput(remotePath, localFile, explicitCT string) (*writeInput, e
 				if n > 0 {
 					part := chunk[:n]
 					total += int64(n)
-					if total > kbsync.MaxFileBytes {
-						return nil, fmt.Errorf("input exceeds maximum file size (%d bytes)", kbsync.MaxFileBytes)
+					if total > maxFileBytes {
+						return nil, fmt.Errorf("input exceeds maximum file size (%d bytes)", maxFileBytes)
 					}
 					_, _ = h.Write(part)
 					if len(sniff) < 512 {
@@ -821,7 +899,7 @@ func prepareWriteInput(remotePath, localFile, explicitCT string) (*writeInput, e
 						sniff = append(sniff, part[:need]...)
 					}
 					if keepInline {
-						if total <= kbsync.InlineMaxBytes {
+						if total <= inlineMaxBytes {
 							inlineBuf = append(inlineBuf, part...)
 						} else {
 							inlineBuf = nil
@@ -856,7 +934,7 @@ func prepareWriteInput(remotePath, localFile, explicitCT string) (*writeInput, e
 	}
 
 	// Reading from stdin or non-regular file (FIFO / process substitution):
-	// buffer up to InlineMaxBytes+1; if small UTF-8, keep in RAM; otherwise spool to temp file.
+	// buffer up to inlineMaxBytes+1; if small UTF-8, keep in RAM; otherwise spool to persistent disk.
 	var r io.Reader = os.Stdin
 	if localFile != "" {
 		f, err := os.Open(localFile)
@@ -866,11 +944,11 @@ func prepareWriteInput(remotePath, localFile, explicitCT string) (*writeInput, e
 		defer f.Close()
 		r = f
 	}
-	head, err := io.ReadAll(io.LimitReader(r, kbsync.InlineMaxBytes+1))
+	head, err := io.ReadAll(io.LimitReader(r, inlineMaxBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(head)) <= kbsync.InlineMaxBytes && utf8.Valid(head) {
+	if int64(len(head)) <= inlineMaxBytes && utf8.Valid(head) {
 		ct := explicitCT
 		if ct == "" {
 			sniff := head
@@ -888,8 +966,11 @@ func prepareWriteInput(remotePath, localFile, explicitCT string) (*writeInput, e
 		}, nil
 	}
 
-	// Spool to temp file capped at MaxFileBytes+1.
-	tmp, err := os.CreateTemp("", "clanker-drive-stdin-*")
+	// Spool to persistent disk (<StateDir>/tmp when available) capped at maxFileBytes+1.
+	if spoolDir != "" {
+		_ = os.MkdirAll(spoolDir, 0o700)
+	}
+	tmp, err := os.CreateTemp(spoolDir, "clanker-drive-stdin-*")
 	if err != nil {
 		return nil, err
 	}
@@ -907,7 +988,7 @@ func prepareWriteInput(remotePath, localFile, explicitCT string) (*writeInput, e
 	}
 	_, _ = h.Write(head)
 	total := int64(len(head))
-	remLimit := int64(kbsync.MaxFileBytes) - total + 1
+	remLimit := maxFileBytes - total + 1
 	if remLimit > 0 {
 		buf := make([]byte, 32*1024)
 		n, copyErr := io.CopyBuffer(io.MultiWriter(tmp, h), io.LimitReader(r, remLimit), buf)
@@ -916,8 +997,8 @@ func prepareWriteInput(remotePath, localFile, explicitCT string) (*writeInput, e
 		}
 		total += n
 	}
-	if total > kbsync.MaxFileBytes {
-		return nil, fmt.Errorf("input exceeds maximum file size (%d bytes)", kbsync.MaxFileBytes)
+	if total > maxFileBytes {
+		return nil, fmt.Errorf("input exceeds maximum file size (%d bytes)", maxFileBytes)
 	}
 	if err := tmp.Close(); err != nil {
 		return nil, err
@@ -941,7 +1022,7 @@ func prepareWriteInput(remotePath, localFile, explicitCT string) (*writeInput, e
 	}, nil
 }
 
-func cmdWrite(ctx context.Context, api *client.Client, args []string, globalJSON bool) {
+func cmdWrite(ctx context.Context, cfg config.Config, api *client.Client, args []string, globalJSON bool) {
 	flagArgs, posArgs, subJSON := splitArgs(
 		args,
 		map[string]bool{"file": true, "base-seq": true, "content-type": true},
@@ -967,7 +1048,12 @@ func cmdWrite(ctx context.Context, api *client.Client, args []string, globalJSON
 		os.Exit(2)
 	}
 
-	in, err := prepareWriteInput(path, *fileFlag, *ctFlag)
+	caps, _ := api.Capabilities(ctx)
+	spoolDir := ""
+	if cfg.StateDir != "" {
+		spoolDir = filepath.Join(cfg.StateDir, "tmp")
+	}
+	in, err := prepareWriteInput(path, *fileFlag, *ctFlag, spoolDir, caps.MaxFileBytes, caps.InlineMaxBytes)
 	if err != nil {
 		die(err)
 	}
@@ -985,16 +1071,36 @@ func cmdWrite(ctx context.Context, api *client.Client, args []string, globalJSON
 	var rec client.FileRecord
 	if in.isUTF8 && in.inlineBytes != nil {
 		rec, err = api.PutFileWithType(ctx, path, string(in.inlineBytes), in.contentType, baseSeq, *forceFlag)
-	} else {
+	} else if caps.DirectUpload && in.size > caps.DirectUploadThresholdBytes {
 		f, openErr := os.Open(in.filePath)
 		if openErr != nil {
 			fail(openErr)
 		}
-		rec, err = api.PutFileRaw(ctx, path, io.LimitReader(f, in.size), in.size, in.hash, in.contentType, baseSeq, *forceFlag)
+		rec, err = api.UploadFileDirect(ctx, client.DirectUploadOptions{
+			Path:        path,
+			File:        f,
+			Size:        in.size,
+			Hash:        in.hash,
+			ContentType: in.contentType,
+			BaseSeq:     baseSeq,
+			Force:       *forceFlag,
+			StateDir:    cfg.StateDir,
+		})
 		_ = f.Close()
+	} else {
+		// Try 0-byte dedup commit first before streaming bytes through Worker.
+		rec, err = api.CommitBlob(ctx, path, in.hash, in.size, in.contentType, baseSeq, *forceFlag)
+		var apiErr *client.APIError
+		if err != nil && errors.As(err, &apiErr) && apiErr.Status == 404 && apiErr.Code == "blob_missing" {
+			f, openErr := os.Open(in.filePath)
+			if openErr != nil {
+				fail(openErr)
+			}
+			rec, err = api.PutFileRaw(ctx, path, io.LimitReader(f, in.size), in.size, in.hash, in.contentType, baseSeq, *forceFlag)
+			_ = f.Close()
+		}
 
 		// Graceful zero-R2 fallback for 256 KiB..2 MiB valid UTF-8 text.
-		var apiErr *client.APIError
 		if err != nil && errors.As(err, &apiErr) && apiErr.Status == 501 && apiErr.Code == "blob_storage_not_configured" && in.size <= kbsync.LegacyInlineMaxBytes {
 			if raw, rErr := os.ReadFile(in.filePath); rErr == nil && utf8.Valid(raw) {
 				rec, err = api.PutFileWithType(ctx, path, string(raw), in.contentType, baseSeq, *forceFlag)
@@ -1200,7 +1306,9 @@ func cmdHistory(ctx context.Context, api *client.Client, args []string, globalJS
 		if !isLikelyTextContentType(resp.Version.ContentType) && isStdoutTTY() {
 			die(fmt.Errorf("binary snapshot (%s, %s); pass --out <file> or redirect stdout", resp.Version.ContentType, humanBytes(resp.Version.Size)))
 		}
-		n, actualHash, err := api.DownloadBlob(ctx, resp.Version.Hash, os.Stdout, kbsync.MaxDownloadBytes)
+		caps, _ := api.Capabilities(ctx)
+		maxDown := max(caps.MaxFileBytes, resp.Version.Size)
+		n, actualHash, err := api.DownloadBlob(ctx, resp.Version.Hash, os.Stdout, maxDown)
 		if err != nil {
 			die(err)
 		}

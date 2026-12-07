@@ -22,10 +22,19 @@ new_sqlite_classes = ["ClankerDriveDO"]
 # Optional DO placement hint used when the singleton is first created:
 # wnam | enam | sam | weur | eeur | apac | oc | afr | me  (empty = automatic)
 CLANKER_DRIVE_LOCATION_HINT = ""
-# Optional storage tuning overrides (empty = defaults: 256 KiB inline, 95 MiB max, 7.5 GB DO pressure valve):
+# Optional storage tuning overrides (empty = defaults: 256 KiB inline, 95 MiB Worker stream / 50 GiB direct R2, 7.5 GB DO pressure valve):
 CLANKER_DRIVE_INLINE_MAX_BYTES = ""
 CLANKER_DRIVE_MAX_FILE_BYTES = ""
 CLANKER_DRIVE_PRESSURE_BYTES = ""
+# Optional direct-to-R2 presigned/multipart transfer config (enables files > 95 MiB up to 50 GiB+):
+# Set R2 S3 API token secrets via `wrangler secret put CLANKER_DRIVE_R2_ACCESS_KEY_ID` and
+# `wrangler secret put CLANKER_DRIVE_R2_SECRET_ACCESS_KEY`, and set account/bucket below.
+# Recommended: also add a 2-day AbortIncompleteMultipartUpload lifecycle rule on your R2 bucket.
+CLANKER_DRIVE_R2_ACCOUNT_ID = ""
+CLANKER_DRIVE_R2_BUCKET_NAME = ""
+CLANKER_DRIVE_DIRECT_UPLOAD_THRESHOLD_BYTES = ""
+CLANKER_DRIVE_MULTIPART_THRESHOLD_BYTES = ""
+CLANKER_DRIVE_MULTIPART_PART_SIZE_BYTES = ""
 
 # Nightly version retention prune + R2 blob GC + optional R2 NDJSON backup.
 [triggers]

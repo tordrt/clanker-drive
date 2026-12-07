@@ -6,15 +6,30 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
+const DefaultMaxSyncFileBytes int64 = 256 * 1024 * 1024 // 256 MiB per-device daemon auto-sync default
+
 type Config struct {
-	URL      string `json:"url"`
-	Token    string `json:"token"`
-	Dir      string `json:"dir"`
-	Device   string `json:"device,omitempty"`
-	StateDir string `json:"-"`
+	URL              string `json:"url"`
+	Token            string `json:"token"`
+	Dir              string `json:"dir"`
+	Device           string `json:"device,omitempty"`
+	MaxSyncFileBytes *int64 `json:"max_sync_file_bytes,omitempty"` // nil = default (256 MiB), 0 = unlimited
+	StateDir         string `json:"-"`
+}
+
+// EffectiveMaxSyncFileBytes returns the per-device auto-sync file size cap (0 = unlimited).
+func (c Config) EffectiveMaxSyncFileBytes() int64 {
+	if c.MaxSyncFileBytes == nil {
+		return DefaultMaxSyncFileBytes
+	}
+	if *c.MaxSyncFileBytes <= 0 {
+		return 0
+	}
+	return *c.MaxSyncFileBytes
 }
 
 func homeDir() string {
@@ -120,6 +135,11 @@ func Load() (Config, error) {
 	if v := os.Getenv("CLANKER_DRIVE_DEVICE"); v != "" {
 		cfg.Device = v
 	}
+	if v := strings.TrimSpace(os.Getenv("CLANKER_DRIVE_MAX_SYNC_FILE_BYTES")); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
+			cfg.MaxSyncFileBytes = &n
+		}
+	}
 
 	cfg.URL = strings.TrimRight(strings.TrimSpace(cfg.URL), "/")
 	cfg.Token = strings.TrimSpace(cfg.Token)
@@ -149,10 +169,11 @@ func Save(cfg Config) error {
 		_ = os.Chmod(dir, 0o700)
 	}
 	out := Config{
-		URL:    strings.TrimRight(strings.TrimSpace(cfg.URL), "/"),
-		Token:  strings.TrimSpace(cfg.Token),
-		Dir:    cfg.Dir,
-		Device: cfg.Device,
+		URL:              strings.TrimRight(strings.TrimSpace(cfg.URL), "/"),
+		Token:            strings.TrimSpace(cfg.Token),
+		Dir:              cfg.Dir,
+		Device:           cfg.Device,
+		MaxSyncFileBytes: cfg.MaxSyncFileBytes,
 	}
 	data, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
