@@ -77,6 +77,8 @@ export interface DrivePrincipal {
   tokenId: string;
   tokenHash: string;
   label: string;
+  actor?: string;
+  userId?: string;
   scope: "ro" | "rw";
   driveId: string;
   locationHint?: DurableObjectLocationHint;
@@ -84,6 +86,11 @@ export interface DrivePrincipal {
   expiresAtMs?: number;
   maxFileBytes?: number;
   maxStorageBytes?: number;
+  storageOffsetBytes?: number;
+}
+
+function principalActor(p: DrivePrincipal): string {
+  return p.actor || p.label;
 }
 
 export interface DriveRequestContext<E extends Env = Env> {
@@ -104,7 +111,7 @@ export interface DriveHooks<E extends Env = Env> {
   getBackupPrefix?(driveId: string): string;
   onAfterMutation?(
     dctx: DriveRequestContext<E>,
-    event: { kind: string; path: string; seq?: number },
+    event: { kind: string; path: string; seq?: number; liveBytes?: number },
   ): Promise<void>;
   handleDistribution?: boolean;
   allowBackupEndpoint?: boolean;
@@ -125,6 +132,7 @@ export interface DriveMaintenanceOptions {
   dailySubdir?: boolean;
   maxAgeDays?: number;
   minKeepPerPath?: number;
+  maxVersionsBytes?: number;
   gcGraceMs?: number;
   enableBackup?: boolean;
 }
@@ -302,6 +310,7 @@ async function resolveSpillToR2(
     pathPrefixes: principal.pathPrefixes,
     maxFileBytes: principal.maxFileBytes,
     maxStorageBytes: principal.maxStorageBytes,
+    storageOffsetBytes: principal.storageOffsetBytes,
   })) as DoResult<
     | { status: "unchanged"; file: FileRecord }
     | {
@@ -344,11 +353,12 @@ async function resolveSpillToR2(
       pathPrefixes: principal.pathPrefixes,
       maxFileBytes: principal.maxFileBytes,
       maxStorageBytes: principal.maxStorageBytes,
+      storageOffsetBytes: principal.storageOffsetBytes,
       baseSeq: d.base_seq,
       force: d.force,
       dedupSkippedPut,
       leaseId,
-      actor: principal.label,
+      actor: principalActor(principal),
     });
   } finally {
     if (leaseId && !commitCalled) {
@@ -415,9 +425,10 @@ async function performRestore(
   return stub.restoreFile({
     path,
     seq,
-    actor: principal.label,
+    actor: principalActor(principal),
     maxFileBytes: principal.maxFileBytes,
     maxStorageBytes: principal.maxStorageBytes,
+    storageOffsetBytes: principal.storageOffsetBytes,
   });
 }
 
@@ -490,6 +501,7 @@ function createMcpBackend(
           ...opts,
           maxFileBytes: principal.maxFileBytes,
           maxStorageBytes: principal.maxStorageBytes,
+          storageOffsetBytes: principal.storageOffsetBytes,
         }),
         principal,
         blobPrefix,
@@ -507,6 +519,7 @@ function createMcpBackend(
           ...opts,
           maxFileBytes: principal.maxFileBytes,
           maxStorageBytes: principal.maxStorageBytes,
+          storageOffsetBytes: principal.storageOffsetBytes,
         }),
         principal,
         blobPrefix,
@@ -903,6 +916,7 @@ export async function runDriveMaintenance(
   const { pruned } = await stub.pruneVersions({
     maxAgeDays: opts?.maxAgeDays,
     minKeepPerPath: opts?.minKeepPerPath,
+    maxVersionsBytes: opts?.maxVersionsBytes,
   });
 
   let offloadedVersions = 0;
@@ -1270,10 +1284,20 @@ export function createDriveHandler<E extends Env = Env>(
         backupPrefix,
       };
 
+      const stub = hooks.getDriveStub
+        ? hooks.getDriveStub(principal, env)
+        : getStub(env, principal.driveId, principal.locationHint);
+
       const fireAfterMutation = (kind: string, path: string, seq?: number) => {
         if (!hooks.onAfterMutation) return;
         ctx.waitUntil(
-          hooks.onAfterMutation(dctx, { kind, path, seq }).catch(() => {
+          (async () => {
+            let liveBytes: number | undefined;
+            if (typeof stub.liveBytes === "function") {
+              liveBytes = await stub.liveBytes().catch(() => undefined);
+            }
+            await hooks.onAfterMutation!(dctx, { kind, path, seq, ...(liveBytes !== undefined ? { liveBytes } : {}) });
+          })().catch(() => {
             // Post-mutation hooks must not break data-plane responses.
           }),
         );
@@ -1349,10 +1373,6 @@ export function createDriveHandler<E extends Env = Env>(
         }
       }
 
-      const stub = hooks.getDriveStub
-        ? hooks.getDriveStub(principal, env)
-        : getStub(env, principal.driveId, principal.locationHint);
-
       // Stateless Streamable HTTP MCP endpoint (ro/rw; tools filtered & enforced by principal.scope & pathPrefixes)
       if (pathname === "/mcp") {
         const origin = request.headers.get("Origin");
@@ -1424,12 +1444,16 @@ export function createDriveHandler<E extends Env = Env>(
         fwdHeaders.delete("X-CD-Label");
         fwdHeaders.delete("X-CD-Scope");
         fwdHeaders.delete("X-CD-Token-Hash");
+        fwdHeaders.delete("X-CD-User-Id");
         fwdHeaders.delete("X-CD-Auth-Mode");
         fwdHeaders.delete("X-CD-Expires-At");
         fwdHeaders.delete("X-CD-Path-Prefixes");
-        fwdHeaders.set("X-CD-Label", principal.label);
+        fwdHeaders.set("X-CD-Label", principalActor(principal));
         fwdHeaders.set("X-CD-Scope", principal.scope);
         fwdHeaders.set("X-CD-Token-Hash", principal.tokenHash);
+        if (principal.userId) {
+          fwdHeaders.set("X-CD-User-Id", principal.userId);
+        }
         fwdHeaders.set("X-CD-Auth-Mode", hooks.wsAuthMode ?? "custom");
         if (principal.expiresAtMs !== undefined) {
           fwdHeaders.set("X-CD-Expires-At", String(principal.expiresAtMs));
@@ -1446,7 +1470,9 @@ export function createDriveHandler<E extends Env = Env>(
 
       // Read endpoints
       if (method === "GET" && pathname === "/v1/health") {
-        return doResp(await stub.health({ maxFileBytes: principal.maxFileBytes }));
+        const res = await stub.health({ maxFileBytes: principal.maxFileBytes });
+        if (!res.ok) return doResp(res);
+        return jResp({ ...res.data, scope: principal.scope });
       }
 
       if (method === "GET" && pathname === "/v1/changes") {
@@ -1630,6 +1656,7 @@ export function createDriveHandler<E extends Env = Env>(
           pathPrefixes: principal.pathPrefixes,
           maxFileBytes: principal.maxFileBytes,
           maxStorageBytes: principal.maxStorageBytes,
+          storageOffsetBytes: principal.storageOffsetBytes,
         });
         if (!pre.ok) {
           await cancelBodyQuietly(request);
@@ -1706,11 +1733,12 @@ export function createDriveHandler<E extends Env = Env>(
             pathPrefixes: principal.pathPrefixes,
             maxFileBytes: principal.maxFileBytes,
             maxStorageBytes: principal.maxStorageBytes,
+            storageOffsetBytes: principal.storageOffsetBytes,
             baseSeq: baseSeq.value,
             force,
             dedupSkippedPut,
             leaseId,
-            actor: principal.label,
+            actor: principalActor(principal),
           });
           if (committed.ok && !committed.data.unchanged) {
             fireAfterMutation("put_raw", committed.data.path, committed.data.seq);
@@ -1772,6 +1800,7 @@ export function createDriveHandler<E extends Env = Env>(
           pathPrefixes: principal.pathPrefixes,
           maxFileBytes: principal.maxFileBytes,
           maxStorageBytes: principal.maxStorageBytes,
+          storageOffsetBytes: principal.storageOffsetBytes,
         });
         if (!pre.ok) return doResp(pre);
         if (pre.data.status === "unchanged") {
@@ -1798,11 +1827,12 @@ export function createDriveHandler<E extends Env = Env>(
               pathPrefixes: principal.pathPrefixes,
               maxFileBytes: principal.maxFileBytes,
               maxStorageBytes: principal.maxStorageBytes,
+              storageOffsetBytes: principal.storageOffsetBytes,
               baseSeq: baseSeq.value,
               force,
               dedupSkippedPut: true,
               leaseId,
-              actor: principal.label,
+              actor: principalActor(principal),
             });
             if (!committed.ok) return doResp(committed);
             if (!committed.data.unchanged) {
@@ -1841,9 +1871,10 @@ export function createDriveHandler<E extends Env = Env>(
               contentType,
               baseSeq: baseSeq.value,
               force,
-              actor: principal.label,
+              actor: principalActor(principal),
               ownerTokenHash: principal.tokenHash,
               maxStorageBytes: principal.maxStorageBytes,
+              storageOffsetBytes: principal.storageOffsetBytes,
               ttlMs: SINGLE_UPLOAD_TTL_MS,
               leaseId,
             });
@@ -1908,9 +1939,10 @@ export function createDriveHandler<E extends Env = Env>(
               totalParts: plan.totalParts,
               baseSeq: baseSeq.value,
               force,
-              actor: principal.label,
+              actor: principalActor(principal),
               ownerTokenHash: principal.tokenHash,
               maxStorageBytes: principal.maxStorageBytes,
+              storageOffsetBytes: principal.storageOffsetBytes,
               ttlMs: MULTIPART_UPLOAD_TTL_MS,
               leaseId,
             });
@@ -1973,7 +2005,7 @@ export function createDriveHandler<E extends Env = Env>(
           return eResp(400, "invalid_parts", `parts must be a non-empty array of at most ${MAX_PARTS_PER_SIGN_REQ} items`);
         }
 
-        const sessRes = await stub.getUploadSession(uploadId, MULTIPART_UPLOAD_TTL_MS, principal.label, principal.tokenHash);
+        const sessRes = await stub.getUploadSession(uploadId, MULTIPART_UPLOAD_TTL_MS, principalActor(principal), principal.tokenHash);
         if (!sessRes.ok) return doResp(sessRes);
         const sess = sessRes.data;
         const scopeErr = checkPathScope(sess.path, principal.pathPrefixes, driveVersion);
@@ -2028,7 +2060,7 @@ export function createDriveHandler<E extends Env = Env>(
         const body = await readJsonBody(request, MAX_UPLOAD_CONTROL_JSON_BYTES);
         if (body instanceof Response) return body;
 
-        const sessRes = await stub.getUploadSession(uploadId, 10 * 60 * 1000, principal.label, principal.tokenHash);
+        const sessRes = await stub.getUploadSession(uploadId, 10 * 60 * 1000, principalActor(principal), principal.tokenHash);
         if (!sessRes.ok) return doResp(sessRes);
         const sess = sessRes.data;
         const scopeErr = checkPathScope(sess.path, principal.pathPrefixes, driveVersion);
@@ -2087,12 +2119,13 @@ export function createDriveHandler<E extends Env = Env>(
 
         const committed = await stub.completeUploadSession({
           uploadId,
-          actor: principal.label,
+          actor: principalActor(principal),
           ownerTokenHash: principal.tokenHash,
           blobPrefix,
           pathPrefixes: principal.pathPrefixes,
           maxFileBytes: principal.maxFileBytes,
           maxStorageBytes: principal.maxStorageBytes,
+          storageOffsetBytes: principal.storageOffsetBytes,
         });
         if (committed.ok && !committed.data.unchanged) {
           fireAfterMutation("upload_complete", committed.data.path, committed.data.seq);
@@ -2107,7 +2140,7 @@ export function createDriveHandler<E extends Env = Env>(
         if (!uploadId || uploadId.includes("/")) {
           return eResp(400, "invalid_upload_id", "invalid upload_id");
         }
-        const delRes = await stub.deleteUploadSession(uploadId, principal.label, principal.tokenHash);
+        const delRes = await stub.deleteUploadSession(uploadId, principalActor(principal), principal.tokenHash);
         if (!delRes.ok) return doResp(delRes);
         const session = delRes.data.session;
         const s3 = resolveR2S3Config(env);
@@ -2151,6 +2184,7 @@ export function createDriveHandler<E extends Env = Env>(
           pathPrefixes: principal.pathPrefixes,
           maxFileBytes: principal.maxFileBytes,
           maxStorageBytes: principal.maxStorageBytes,
+          storageOffsetBytes: principal.storageOffsetBytes,
         });
         if (!pre.ok) return doResp(pre);
         if (pre.data.status === "unchanged") {
@@ -2174,10 +2208,11 @@ export function createDriveHandler<E extends Env = Env>(
           pathPrefixes: principal.pathPrefixes,
           maxFileBytes: principal.maxFileBytes,
           maxStorageBytes: principal.maxStorageBytes,
+          storageOffsetBytes: principal.storageOffsetBytes,
           baseSeq: baseSeq.value,
           force: body.force === true,
           dedupSkippedPut: true,
-          actor: principal.label,
+          actor: principalActor(principal),
         });
         if (committed.ok && !committed.data.unchanged) {
           fireAfterMutation("commit", committed.data.path, committed.data.seq);
@@ -2202,9 +2237,10 @@ export function createDriveHandler<E extends Env = Env>(
           contentType: typeof body.content_type === "string" ? body.content_type : undefined,
           baseSeq: baseSeq.value,
           force: body.force === true,
-          actor: principal.label,
+          actor: principalActor(principal),
           maxFileBytes: principal.maxFileBytes,
           maxStorageBytes: principal.maxStorageBytes,
+          storageOffsetBytes: principal.storageOffsetBytes,
         });
         const spill = await handleSpillToR2(env, stub, res, principal, blobPrefix, driveVersion);
         if (spill.seq !== undefined && spill.path) {
@@ -2229,9 +2265,10 @@ export function createDriveHandler<E extends Env = Env>(
           oldStr: body.old_str as string,
           newStr: body.new_str as string,
           baseSeq: baseSeq.value,
-          actor: principal.label,
+          actor: principalActor(principal),
           maxFileBytes: principal.maxFileBytes,
           maxStorageBytes: principal.maxStorageBytes,
+          storageOffsetBytes: principal.storageOffsetBytes,
         });
         const spill = await handleSpillToR2(env, stub, res, principal, blobPrefix, driveVersion);
         if (spill.seq !== undefined && spill.path) {
@@ -2271,7 +2308,7 @@ export function createDriveHandler<E extends Env = Env>(
           return eResp(400, "invalid_base_seq", "base_seq must be a non-negative integer");
         }
         const force = url.searchParams.get("force") === "1" || url.searchParams.get("force") === "true";
-        const deleted = await stub.deleteFile({ path, baseSeq: baseSeq.value, force, actor: principal.label });
+        const deleted = await stub.deleteFile({ path, baseSeq: baseSeq.value, force, actor: principalActor(principal) });
         if (deleted.ok && !deleted.data.unchanged) {
           fireAfterMutation("delete", deleted.data.path, deleted.data.seq);
         }
@@ -2295,7 +2332,7 @@ export function createDriveHandler<E extends Env = Env>(
           from: body.from as string,
           to: body.to as string,
           baseSeq: baseSeq.value,
-          actor: principal.label,
+          actor: principalActor(principal),
         });
         if (moved.ok && moved.data.from !== moved.data.to) {
           fireAfterMutation("move", moved.data.to, moved.data.file.seq);

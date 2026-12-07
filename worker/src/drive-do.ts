@@ -91,6 +91,7 @@ interface WsAttachment {
   label: string;
   scope: "ro" | "rw";
   tokenHash: string;
+  userId?: string;
   clientId: string;
   authMode?: "env" | "custom";
   expiresAtMs?: number;
@@ -335,6 +336,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
     existingLiveSize: number,
     maxStorageBytes?: number,
     excludeUploadId?: string,
+    storageOffsetBytes?: number,
   ): void {
     if (maxStorageBytes === undefined || !Number.isSafeInteger(maxStorageBytes) || maxStorageBytes < 0) return;
     const delta = newSize - existingLiveSize;
@@ -354,13 +356,23 @@ export class ClankerDriveDO extends DurableObject<Env> {
       : (this.sql
           .exec(`SELECT COALESCE(SUM(size), 0) AS total FROM upload_sessions WHERE expires_at > ?`, nowMs)
           .toArray()[0] as { total?: number } | undefined);
-    const currentTotal = Number(liveRow?.total ?? 0) + Number(pendingRow?.total ?? 0);
+    const driveTotal = Number(liveRow?.total ?? 0) + Number(pendingRow?.total ?? 0);
+    const offset =
+      storageOffsetBytes !== undefined && Number.isSafeInteger(storageOffsetBytes) && storageOffsetBytes > 0
+        ? storageOffsetBytes
+        : 0;
+    const currentTotal = driveTotal + offset;
     if (currentTotal + delta > maxStorageBytes) {
       throw new DriveError(
         402,
         "quota_exceeded",
         `drive storage quota exceeded (${currentTotal + delta} > ${maxStorageBytes} bytes)`,
-        { used_bytes: currentTotal, requested_delta: delta, max_storage_bytes: maxStorageBytes },
+        {
+          used_bytes: currentTotal,
+          ...(offset > 0 ? { drive_used_bytes: driveTotal } : {}),
+          requested_delta: delta,
+          max_storage_bytes: maxStorageBytes,
+        },
       );
     }
   }
@@ -641,6 +653,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
       const label = request.headers.get("X-CD-Label") ?? "";
       const scope = request.headers.get("X-CD-Scope") as "ro" | "rw" | null;
       const tokenHash = request.headers.get("X-CD-Token-Hash") ?? "";
+      const userId = request.headers.get("X-CD-User-Id")?.trim() || undefined;
       if (!label || (scope !== "ro" && scope !== "rw") || !tokenHash) {
         return new Response("Unauthorized", { status: 401 });
       }
@@ -691,6 +704,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
         label,
         scope,
         tokenHash,
+        ...(userId ? { userId } : {}),
         clientId: crypto.randomUUID(),
         authMode,
         ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
@@ -757,7 +771,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
     }
   }
 
-  /** Immediately close all hibernated WebSockets authenticated with tokenHash. */
+  /** Immediately close all hibernated WebSockets authenticated with tokenHash (no persistent blacklist). */
   async revokeToken(tokenHash: string): Promise<{ closed: number }> {
     let closed = 0;
     for (const ws of this.ctx.getWebSockets()) {
@@ -772,6 +786,51 @@ export class ClankerDriveDO extends DurableObject<Env> {
       }
     }
     return { closed };
+  }
+
+  /** Immediately close all hibernated WebSockets matching any hash in tokenHashes (no persistent blacklist). */
+  async revokeTokens(tokenHashes: string[]): Promise<{ closed: number }> {
+    if (tokenHashes.length === 0) return { closed: 0 };
+    const set = new Set(tokenHashes);
+    let closed = 0;
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = ws.deserializeAttachment() as WsAttachment | null;
+      if (att && set.has(att.tokenHash)) {
+        try {
+          ws.close(4001, "token_revoked");
+        } catch {
+          // ignore
+        }
+        closed++;
+      }
+    }
+    return { closed };
+  }
+
+  /** Immediately close all hibernated WebSockets belonging to userId (no persistent blacklist). */
+  async revokeUser(userId: string): Promise<{ closed: number }> {
+    if (!userId) return { closed: 0 };
+    let closed = 0;
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = ws.deserializeAttachment() as WsAttachment | null;
+      if (att && att.userId === userId) {
+        try {
+          ws.close(4001, "token_revoked");
+        } catch {
+          // ignore
+        }
+        closed++;
+      }
+    }
+    return { closed };
+  }
+
+  /** Return total live (non-deleted) file bytes stored in this drive. */
+  async liveBytes(): Promise<number> {
+    const row = this.sql
+      .exec(`SELECT COALESCE(SUM(size), 0) AS total FROM files WHERE deleted = 0`)
+      .toArray()[0] as { total?: number } | undefined;
+    return Number(row?.total ?? 0);
   }
 
   /** Immediately close all hibernated WebSockets on this drive. */
@@ -1257,6 +1316,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
     actor: string;
     maxFileBytes?: number;
     maxStorageBytes?: number;
+    storageOffsetBytes?: number;
   }): Promise<DoResult<FileRecord & { unchanged?: boolean }>> {
     let normalized: { path: string; pathLower: string };
     let validated: { content: string; size: number };
@@ -1357,7 +1417,13 @@ export class ClankerDriveDO extends DurableObject<Env> {
           return { ...toFileRecord(existing), unchanged: true };
         }
 
-        this.assertStorageQuota(size, existing && existing.deleted === 0 ? existing.size : 0, opts.maxStorageBytes);
+        this.assertStorageQuota(
+          size,
+          existing && existing.deleted === 0 ? existing.size : 0,
+          opts.maxStorageBytes,
+          undefined,
+          opts.storageOffsetBytes,
+        );
 
         // Spill to R2 if R2 is bound and content exceeds inline cap or DO is under storage pressure.
         if (this.hasR2() && (size > this.inlineMaxBytes() || this.sql.databaseSize >= this.pressureBytes())) {
@@ -1443,6 +1509,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
     pathPrefixes?: string[];
     maxFileBytes?: number;
     maxStorageBytes?: number;
+    storageOffsetBytes?: number;
   }): Promise<
     DoResult<
       | { status: "unchanged"; file: FileRecord }
@@ -1548,7 +1615,13 @@ export class ClankerDriveDO extends DurableObject<Env> {
         return { status: "unchanged" as const, file: toFileRecord(existing) };
       }
 
-      this.assertStorageQuota(opts.size, existing && existing.deleted === 0 ? existing.size : 0, opts.maxStorageBytes);
+      this.assertStorageQuota(
+        opts.size,
+        existing && existing.deleted === 0 ? existing.size : 0,
+        opts.maxStorageBytes,
+        undefined,
+        opts.storageOffsetBytes,
+      );
 
       const leaseId = opts.registerInFlight === false ? undefined : this.addInFlightLease(blobKey, nowMs);
       return {
@@ -1573,6 +1646,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
     pathPrefixes?: string[];
     maxFileBytes?: number;
     maxStorageBytes?: number;
+    storageOffsetBytes?: number;
     baseSeq?: number;
     force?: boolean;
     dedupSkippedPut?: boolean;
@@ -1693,6 +1767,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
           existing && existing.deleted === 0 ? existing.size : 0,
           opts.maxStorageBytes,
           opts.deleteUploadId,
+          opts.storageOffsetBytes,
         );
 
         const seq = this.nextSeq();
@@ -1767,6 +1842,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
     actor: string;
     maxFileBytes?: number;
     maxStorageBytes?: number;
+    storageOffsetBytes?: number;
   }): Promise<DoResult<FileRecord & { unchanged?: boolean }>> {
     let normalized: { path: string; pathLower: string };
     try {
@@ -1838,6 +1914,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
       actor: opts.actor,
       maxFileBytes: opts.maxFileBytes,
       maxStorageBytes: opts.maxStorageBytes,
+      storageOffsetBytes: opts.storageOffsetBytes,
     });
   }
 
@@ -2093,6 +2170,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
     actor: string;
     maxFileBytes?: number;
     maxStorageBytes?: number;
+    storageOffsetBytes?: number;
   }): Promise<DoResult<FileRecord>> {
     const now = new Date().toISOString();
     let notify: ChangeNotify | null = null;
@@ -2144,7 +2222,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
         }
 
         const existingLiveSize = liveLower && liveLower.path === path ? liveLower.size : 0;
-        this.assertStorageQuota(ver.size, existingLiveSize, opts.maxStorageBytes);
+        this.assertStorageQuota(ver.size, existingLiveSize, opts.maxStorageBytes, undefined, opts.storageOffsetBytes);
 
         const storage = normStorage(ver.storage);
         const contentType = ver.content_type || DEFAULT_TEXT_CONTENT_TYPE;
@@ -2231,6 +2309,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
     actor: string;
     ownerTokenHash?: string;
     maxStorageBytes?: number;
+    storageOffsetBytes?: number;
     ttlMs: number;
     leaseId?: string;
   }): Promise<DoResult<UploadSession>> {
@@ -2265,7 +2344,13 @@ export class ClankerDriveDO extends DurableObject<Env> {
         const existingRow = this.sql
           .exec(`SELECT size FROM files WHERE path = ? AND deleted = 0`, opts.path)
           .toArray()[0] as { size?: number } | undefined;
-        this.assertStorageQuota(opts.size, Number(existingRow?.size ?? 0), opts.maxStorageBytes);
+        this.assertStorageQuota(
+          opts.size,
+          Number(existingRow?.size ?? 0),
+          opts.maxStorageBytes,
+          undefined,
+          opts.storageOffsetBytes,
+        );
         this.sql.exec(
           `INSERT INTO upload_sessions (
              upload_id, mode, r2_upload_id, path, hash, blob_key, size, content_type,
@@ -2413,6 +2498,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
     pathPrefixes?: string[];
     maxFileBytes?: number;
     maxStorageBytes?: number;
+    storageOffsetBytes?: number;
   }): Promise<DoResult<FileRecord & { unchanged?: boolean }>> {
     const row = this.sql
       .exec(`SELECT * FROM upload_sessions WHERE upload_id = ?`, opts.uploadId)
@@ -2442,6 +2528,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
       pathPrefixes: opts.pathPrefixes,
       maxFileBytes: opts.maxFileBytes,
       maxStorageBytes: opts.maxStorageBytes,
+      storageOffsetBytes: opts.storageOffsetBytes,
       baseSeq: sess.base_seq ?? undefined,
       force: sess.force,
       deleteUploadId: opts.uploadId,
@@ -2533,10 +2620,19 @@ export class ClankerDriveDO extends DurableObject<Env> {
     );
   }
 
-  /** Prune file_versions older than maxAgeDays while always keeping at least minKeepPerPath per path. */
-  async pruneVersions(opts?: { maxAgeDays?: number; minKeepPerPath?: number }): Promise<{ pruned: number }> {
+  /**
+   * Prune file_versions older than maxAgeDays while keeping at least minKeepPerPath per path.
+   * When maxVersionsBytes is specified and total version bytes still exceed the budget,
+   * prunes oldest versions globally (relaxing minKeepPerPath down to 1) until under budget.
+   */
+  async pruneVersions(opts?: {
+    maxAgeDays?: number;
+    minKeepPerPath?: number;
+    maxVersionsBytes?: number;
+  }): Promise<{ pruned: number }> {
     const maxAgeDays = opts?.maxAgeDays ?? 30;
     const minKeepPerPath = opts?.minKeepPerPath ?? 50;
+    const maxVersionsBytes = opts?.maxVersionsBytes;
     const cutoff = new Date(Date.now() - maxAgeDays * 86_400_000).toISOString();
 
     return this.ctx.storage.transactionSync(() => {
@@ -2556,6 +2652,40 @@ export class ClankerDriveDO extends DurableObject<Env> {
         minKeepPerPath,
         cutoff,
       );
+
+      if (maxVersionsBytes !== undefined && Number.isSafeInteger(maxVersionsBytes) && maxVersionsBytes >= 0) {
+        let totalBytes = Number(
+          (this.sql.exec(`SELECT COALESCE(SUM(size), 0) AS total FROM file_versions`).toArray()[0] as { total?: number })
+            ?.total ?? 0,
+        );
+        if (totalBytes > maxVersionsBytes) {
+          const candidates = this.sql
+            .exec(
+              `SELECT seq, size FROM (
+                 SELECT seq, size,
+                        ROW_NUMBER() OVER (PARTITION BY path ORDER BY seq DESC) AS rn
+                 FROM file_versions
+               )
+               WHERE rn > 1
+               ORDER BY seq ASC`,
+            )
+            .toArray() as { seq: number; size: number }[];
+          const toDelete: number[] = [];
+          for (const row of candidates) {
+            if (totalBytes <= maxVersionsBytes) break;
+            toDelete.push(row.seq);
+            totalBytes -= Number(row.size ?? 0);
+          }
+          // Cloudflare DO SQLite caps bound parameters at 100 per query.
+          const chunkSize = 90;
+          for (let i = 0; i < toDelete.length; i += chunkSize) {
+            const chunk = toDelete.slice(i, i + chunkSize);
+            const placeholders = chunk.map(() => "?").join(", ");
+            this.sql.exec(`DELETE FROM file_versions WHERE seq IN (${placeholders})`, ...chunk);
+          }
+        }
+      }
+
       const after = (
         this.sql.exec(`SELECT COUNT(*) AS c FROM file_versions`).toArray()[0] as { c: number }
       ).c;

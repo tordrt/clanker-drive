@@ -2,6 +2,8 @@
 // Pure TypeScript (zero runtime dependencies); unit-testable with a mock McpBackend.
 
 import type { Principal, Scope } from "./auth.ts";
+
+export type McpPrincipal = Principal & { actor?: string };
 import type { DoResult, FileMeta, FileRecord, SearchHit, VersionSummary } from "./drive-do.ts";
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"] as const;
@@ -415,13 +417,14 @@ function fileSummary(rec: FileRecord & { unchanged?: boolean }): Record<string, 
 async function executeTool(
   tool: InternalToolDef,
   args: Record<string, unknown>,
-  principal: Principal,
+  principal: McpPrincipal,
   backend: McpBackend,
   r2Budget?: { remainingBytes: number },
 ): Promise<ToolCallResult> {
   if (tool.scope === "rw" && principal.scope !== "rw") {
     return errText("forbidden", "write scope ('rw') required");
   }
+  const actor = principal.actor || principal.label;
 
   switch (tool.name) {
     case "drive_list": {
@@ -502,7 +505,7 @@ async function executeTool(
         contentType: args.content_type as string | undefined,
         baseSeq: baseSeq.value,
         force: args.force === true,
-        actor: principal.label,
+        actor,
       });
       if (!res.ok) return errText(res.code, res.message, res.details);
       return okText(JSON.stringify(fileSummary(res.data), null, 2));
@@ -522,7 +525,7 @@ async function executeTool(
         oldStr: oldStr.value,
         newStr: newStr.value,
         baseSeq: baseSeq.value,
-        actor: principal.label,
+        actor,
       });
       if (!res.ok) return errText(res.code, res.message, res.details);
       return okText(JSON.stringify(fileSummary(res.data), null, 2));
@@ -540,7 +543,7 @@ async function executeTool(
         path: path.value,
         baseSeq: baseSeq.value,
         force: args.force === true,
-        actor: principal.label,
+        actor,
       });
       if (!res.ok) return errText(res.code, res.message, res.details);
       return okText(JSON.stringify(res.data, null, 2));
@@ -557,7 +560,7 @@ async function executeTool(
         from: from.value,
         to: to.value,
         baseSeq: baseSeq.value,
-        actor: principal.label,
+        actor,
       });
       if (!res.ok) return errText(res.code, res.message, res.details);
       return okText(
@@ -584,7 +587,7 @@ async function executeTool(
       const res = await backend.restoreFile({
         path: path.value,
         seq: seq.value,
-        actor: principal.label,
+        actor,
       });
       if (!res.ok) return errText(res.code, res.message, res.details);
       return okText(JSON.stringify(fileSummary(res.data), null, 2));
@@ -596,7 +599,7 @@ async function executeTool(
 }
 
 export interface HandleMcpOptions {
-  principal: Principal;
+  principal: McpPrincipal;
   backend: McpBackend;
   serverVersion: string | number;
   r2Budget?: { remainingBytes: number };

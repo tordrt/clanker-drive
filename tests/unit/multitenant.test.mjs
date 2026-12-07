@@ -19,7 +19,7 @@ registerHooks({
   },
 });
 
-const { createDriveHandler } = await import("../../worker/src/lib.ts");
+const { createDriveHandler, runDriveMaintenance } = await import("../../worker/src/lib.ts");
 
 test("normalizeBlobPrefix validates and normalizes prefixes strictly", () => {
   assert.equal(normalizeBlobPrefix(undefined), "blobs/");
@@ -182,4 +182,152 @@ test("createDriveHandler enforces multi-tenant routing, fail-closed prefixes, bl
   currentPrincipal = { ...currentPrincipal, expiresAtMs: Date.now() - 1000 };
   const expResp = await handler.fetch(new Request("https://api.example/d/drv_123/v1/health"), env, ctx);
   assert.equal(expResp.status, 401);
+});
+
+test("createDriveHandler supports account-scoped /d/:driveId auth, actor, userId WS header, storageOffsetBytes, liveBytes, and health scope", async () => {
+  const seenAuthPaths = [];
+  const calls = [];
+  const mutations = [];
+  const pendingWaitUntil = [];
+
+  const fakeStub = {
+    async health() {
+      return { ok: true, data: { live_files: 1, total_bytes: 512, latest_seq: 3 } };
+    },
+    async liveBytes() {
+      return 1024;
+    },
+    async putFile(opts) {
+      calls.push({ fn: "putFile", opts });
+      return {
+        ok: true,
+        data: {
+          path: opts.path,
+          hash: "a".repeat(64),
+          size: opts.content.length,
+          seq: 4,
+          deleted: false,
+          storage: "inline",
+          content_type: "text/markdown",
+          updated_at: "2026-12-07T00:00:00Z",
+          updated_by: opts.actor,
+        },
+      };
+    },
+    async fetch(req) {
+      calls.push({
+        fn: "ws",
+        label: req.headers.get("X-CD-Label"),
+        userId: req.headers.get("X-CD-User-Id"),
+        scope: req.headers.get("X-CD-Scope"),
+      });
+      return new Response("ws-ok", { status: 200 });
+    },
+  };
+
+  let currentScope = "rw";
+  const handler = createDriveHandler({
+    async authenticate(request) {
+      const u = new URL(request.url);
+      seenAuthPaths.push(u.pathname);
+      const m = /^\/d\/([^/]+)\//.exec(u.pathname);
+      return {
+        tokenId: "dev-tok-1",
+        tokenHash: "d".repeat(64),
+        label: "macbook",
+        actor: "alice@example.com (macbook)",
+        userId: "usr_alice",
+        scope: currentScope,
+        driveId: m ? decodeURIComponent(m[1]) : "drv_default",
+        maxStorageBytes: 10_000,
+        storageOffsetBytes: 4_000,
+      };
+    },
+    getDriveStub() {
+      return fakeStub;
+    },
+    async onAfterMutation(_dctx, event) {
+      mutations.push(event);
+    },
+  });
+
+  const env = {};
+  const ctx = {
+    waitUntil(p) {
+      pendingWaitUntil.push(p);
+    },
+  };
+
+  // 1. Original /d/:driveId pathname is passed to hooks.authenticate; /v1/health includes scope.
+  currentScope = "ro";
+  const healthResp = await handler.fetch(new Request("https://api.example/d/drv_shared/v1/health"), env, ctx);
+  assert.equal(healthResp.status, 200);
+  assert.equal(seenAuthPaths[0], "/d/drv_shared/v1/health");
+  const healthJson = await healthResp.json();
+  assert.equal(healthJson.scope, "ro");
+
+  // 2. WebSocket forwards X-CD-User-Id and X-CD-Label=actor, stripping spoofed incoming X-CD-User-Id.
+  const wsResp = await handler.fetch(
+    new Request("https://api.example/d/drv_shared/v1/ws", {
+      headers: { Upgrade: "websocket", "X-CD-User-Id": "usr_spoofed" },
+    }),
+    env,
+    ctx,
+  );
+  assert.equal(wsResp.status, 200);
+  assert.deepEqual(calls.at(-1), {
+    fn: "ws",
+    label: "alice@example.com (macbook)",
+    userId: "usr_alice",
+    scope: "ro",
+  });
+
+  // 3. PUT forwards actor + storageOffsetBytes and passes liveBytes to onAfterMutation.
+  currentScope = "rw";
+  const putResp = await handler.fetch(
+    new Request("https://api.example/d/drv_shared/v1/file", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "notes/hello.md", content: "hello" }),
+    }),
+    env,
+    ctx,
+  );
+  assert.equal(putResp.status, 200);
+  await Promise.all(pendingWaitUntil);
+  assert.equal(calls.at(-1).opts.actor, "alice@example.com (macbook)");
+  assert.equal(calls.at(-1).opts.storageOffsetBytes, 4_000);
+  assert.deepEqual(mutations, [{ kind: "put", path: "notes/hello.md", seq: 4, liveBytes: 1024 }]);
+});
+
+test("runDriveMaintenance forwards maxVersionsBytes to pruneVersions", async () => {
+  let seenPruneOpts = null;
+  const fakeStub = {
+    async pruneVersions(opts) {
+      seenPruneOpts = opts;
+      return { pruned: 3 };
+    },
+    async listExpiredUploadSessions() {
+      return [];
+    },
+    async health() {
+      return { ok: true, data: { total_bytes: 100, versions_bytes: 200, db_size_bytes: 4096, live_files: 1, latest_seq: 5 } };
+    },
+  };
+  const res = await runDriveMaintenance(
+    {},
+    {
+      stub: fakeStub,
+      maxAgeDays: 14,
+      minKeepPerPath: 10,
+      maxVersionsBytes: 1_000_000,
+      enableBackup: false,
+    },
+  );
+  assert.equal(res.pruned_versions, 3);
+  assert.deepEqual(seenPruneOpts, {
+    maxAgeDays: 14,
+    minKeepPerPath: 10,
+    maxVersionsBytes: 1_000_000,
+  });
 });
