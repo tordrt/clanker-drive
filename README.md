@@ -146,8 +146,10 @@ Auth, drives & daemon:
   clanker-drive logout | whoami
   clanker-drive drives [ls]                          List available & mounted drives
   clanker-drive drives mount <slug|id> [--dir PATH] [--ro] [--no-sync]
+  clanker-drive drives mount --all [--ro] [--no-sync]
   clanker-drive drives mount <slug> --url URL --token TOKEN [--dir PATH] [--ro]
   clanker-drive drives unmount <slug|id> [--purge-local]
+  clanker-drive drives pause|resume <slug|id>        Temporarily pause or resume syncing a drive
   clanker-drive sync [--drive <slug|id>]             One-shot sync (all mounts or one drive)
   clanker-drive daemon                               Run foreground live sync daemon
   clanker-drive daemon install|uninstall|status|logs Manage launchd / systemd --user / Task Scheduler service

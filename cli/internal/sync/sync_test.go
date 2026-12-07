@@ -3,6 +3,8 @@ package sync
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -1938,5 +1940,99 @@ func TestReadOnlySyncPullsWithoutWrites(t *testing.T) {
 	if putHits != 0 || rawPutHits != 0 || commitHits != 0 || moveHits != 0 || len(ops) != 0 {
 		t.Fatalf("expected zero write RPCs in ro mode, got put=%d raw=%d commit=%d move=%d ops=%v",
 			putHits, rawPutHits, commitHits, moveHits, ops)
+	}
+
+	// CountUnpushedLocalEdits should detect local untracked + deleted + modified files (ignoring .conflict-*).
+	if got := eng.CountUnpushedLocalEdits(); got != 2 {
+		// notes/local-only.md is untracked locally and notes/keep.md was deleted locally; conflict file is ignored.
+		t.Fatalf("expected 2 unpushed local edits (notes/local-only.md + deleted notes/keep.md), got %d", got)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "notes", "readme.md"), []byte("viewer-edited-again\n"), 0o644)
+	if got := eng.CountUnpushedLocalEdits(); got != 3 {
+		t.Fatalf("expected 3 unpushed local edits after editing readme.md, got %d", got)
+	}
+}
+
+func TestCountUnpushedLocalEditsEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+	stateDir := t.TempDir()
+
+	writeAndHash := func(rel string, body []byte) (string, int64, int64) {
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(full, body, 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		info, err := os.Stat(full)
+		if err != nil {
+			t.Fatalf("stat: %v", err)
+		}
+		h := sha256.Sum256(body)
+		return hex.EncodeToString(h[:]), info.Size(), info.ModTime().UnixNano()
+	}
+
+	hClean, szClean, _ := writeAndHash("clean.txt", []byte("hello world\n"))
+	hTouch, szTouch, mtTouch := writeAndHash("touched.txt", []byte("same content\n"))
+	hRacy, szRacy, mtRacy := writeAndHash("racy.txt", []byte("aaaa"))
+	hLegacyOK, _, _ := writeAndHash("legacy-ok.txt", []byte("unchanged legacy\n"))
+	hLegacyMod, _, _ := writeAndHash("legacy-mod.txt", []byte("before\n"))
+	hConflict, szConflict, mtConflict := writeAndHash("doc.conflict-dev1-1.md", []byte("remote conflict\n"))
+
+	if err := os.WriteFile(filepath.Join(dir, ".clankerignore"), []byte("ignored/\n*.tmp\n"), 0o644); err != nil {
+		t.Fatalf("write .clankerignore: %v", err)
+	}
+	writeAndHash("ignored/secret.txt", []byte("ignored\n"))
+	writeAndHash("scratch.tmp", []byte("ignored\n"))
+	_ = os.Symlink(filepath.Join(dir, "clean.txt"), filepath.Join(dir, "link.txt"))
+
+	oldTime := time.Now().Add(-10 * time.Second)
+	_ = os.Chtimes(filepath.Join(dir, "clean.txt"), oldTime, oldTime)
+	mtClean := oldTime.UnixNano()
+
+	newerTime := time.Now().Add(5 * time.Second)
+	_ = os.Chtimes(filepath.Join(dir, "touched.txt"), newerTime, newerTime)
+
+	racyFull := filepath.Join(dir, "racy.txt")
+	if err := os.WriteFile(racyFull, []byte("bbbb"), 0o644); err != nil {
+		t.Fatalf("write racy: %v", err)
+	}
+	racyTime := time.Unix(0, mtRacy)
+	_ = os.Chtimes(racyFull, racyTime, racyTime)
+
+	if err := os.WriteFile(filepath.Join(dir, "legacy-mod.txt"), []byte("after!\n"), 0o644); err != nil {
+		t.Fatalf("write legacy-mod: %v", err)
+	}
+
+	eng, err := NewEngine(nil, dir, stateDir, "dev1")
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	ignSum := sha256.Sum256([]byte("ignored/\n*.tmp\n"))
+	eng.Manifest = Manifest{
+		SavedAt: time.Now().UnixNano(),
+		Files: map[string]ManifestEntry{
+			".clankerignore":         {Hash: hex.EncodeToString(ignSum[:])},
+			"clean.txt":              {Hash: hClean, Size: szClean, ModTime: mtClean},
+			"touched.txt":            {Hash: hTouch, Size: szTouch, ModTime: mtTouch},
+			"racy.txt":               {Hash: hRacy, Size: szRacy, ModTime: mtRacy},
+			"legacy-ok.txt":          {Hash: hLegacyOK, Size: 0, ModTime: 0},
+			"legacy-mod.txt":         {Hash: hLegacyMod, Size: 0, ModTime: 0},
+			"doc.conflict-dev1-1.md": {Hash: hConflict, Size: szConflict, ModTime: mtConflict},
+		},
+	}
+
+	if got := eng.CountUnpushedLocalEdits(); got != 2 {
+		t.Fatalf("expected 2 unpushed edits (racy.txt + legacy-mod.txt), got %d", got)
+	}
+
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+	engMissing := &Engine{SyncDir: missingDir, Manifest: Manifest{Files: map[string]ManifestEntry{}}}
+	if got := engMissing.CountUnpushedLocalEdits(); got != 0 {
+		t.Fatalf("expected 0 for missing SyncDir, got %d", got)
+	}
+	if _, err := os.Stat(missingDir); !os.IsNotExist(err) {
+		t.Fatalf("CountUnpushedLocalEdits must not recreate missing SyncDir, stat err=%v", err)
 	}
 }

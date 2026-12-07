@@ -2455,3 +2455,116 @@ func (e *Engine) ListConflicts() []string {
 	sort.Strings(out)
 	return out
 }
+
+// CountUnpushedLocalEdits counts local creations, modifications, and deletions
+// relative to the saved manifest (used to hint when a read-only mount has local
+// edits that will not be pushed to the server).
+func (e *Engine) CountUnpushedLocalEdits() int {
+	root, err := os.OpenRoot(e.SyncDir)
+	if err != nil {
+		return 0
+	}
+	defer root.Close()
+
+	ignore := LoadIgnoreFileRoot(root)
+	seen := make(map[string]struct{}, len(e.Manifest.Files))
+	count := 0
+
+	_ = filepath.WalkDir(e.SyncDir, func(full string, d fs.DirEntry, err error) error {
+		if err != nil || full == e.SyncDir {
+			return nil
+		}
+		rel, err := filepath.Rel(e.SyncDir, full)
+		if err != nil {
+			return nil
+		}
+		if ignore.Match(rel, d.IsDir()) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			if IsInvalidCrossOSSegment(d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		normRel, err := NormalizeRelPath(rel)
+		if err != nil {
+			return nil
+		}
+		if IsConflictPath(normRel) || strings.HasPrefix(path.Base(normRel), ".cd-tmp-") {
+			return nil
+		}
+		seen[normRel] = struct{}{}
+		entry, tracked := e.Manifest.Files[normRel]
+		if !tracked {
+			count++
+			return nil
+		}
+		slashRel := filepath.ToSlash(rel)
+		info, err := root.Lstat(slashRel)
+		if err != nil || !info.Mode().IsRegular() {
+			return nil
+		}
+		if entry.ModTime != 0 {
+			if info.Size() != entry.Size {
+				count++
+				return nil
+			}
+			if e.Manifest.SavedAt > 0 &&
+				info.ModTime().UnixNano() == entry.ModTime &&
+				e.Manifest.SavedAt-info.ModTime().UnixNano() > int64(2*time.Second) {
+				return nil
+			}
+		}
+		f, oErr := root.Open(slashRel)
+		if oErr != nil {
+			return nil
+		}
+		fi, sErr := f.Stat()
+		if sErr != nil || !fi.Mode().IsRegular() {
+			_ = f.Close()
+			return nil
+		}
+		h := sha256.New()
+		var n int64
+		var cErr error
+		if entry.ModTime != 0 {
+			n, cErr = io.Copy(h, io.LimitReader(f, entry.Size+1))
+			_ = f.Close()
+			if cErr == nil && (n != entry.Size || hex.EncodeToString(h.Sum(nil)) != entry.Hash) {
+				count++
+			}
+		} else {
+			_, cErr = io.Copy(h, f)
+			_ = f.Close()
+			if cErr == nil && hex.EncodeToString(h.Sum(nil)) != entry.Hash {
+				count++
+			}
+		}
+		return nil
+	})
+
+	for p := range e.Manifest.Files {
+		if IsConflictPath(p) {
+			continue
+		}
+		if _, ok := seen[p]; !ok {
+			if !ignore.Match(p, false) {
+				count++
+			}
+		}
+	}
+	return count
+}

@@ -7,7 +7,7 @@ The CLI is self-documenting — run `clanker-drive --help` or `clanker-drive <cm
 ## Quick Commands
 
 ```sh
-clanker-drive drives [ls|mount|unmount]             # list, mount (cloud or --url/--token), or unmount drives
+clanker-drive drives [ls|mount|unmount|pause|resume] # manage mounts (--all, or --url/--token)
 clanker-drive ls [prefix] [-l]                      # list files
 clanker-drive search "<query>" [--prefix P]         # full-text (text) + path (binaries)
 clanker-drive read <path> [-o FILE]                 # print text or download binary

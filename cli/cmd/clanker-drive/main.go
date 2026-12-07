@@ -43,7 +43,7 @@ Sync & daemon:
   clanker-drive login [--url URL] [--root-dir ~/clanker-drive] [--device NAME] [--drive SLUG]
   clanker-drive logout                               Revoke token and clear local credentials
   clanker-drive whoami [--drive SLUG]                Show authenticated user, drive, and token scope
-  clanker-drive drives [ls|mount|unmount]            List, mount, or unmount owned & shared drives
+  clanker-drive drives [ls|mount|unmount|pause|resume] List, mount, unmount, or pause drives
   clanker-drive init [--url URL] [--token TOKEN] [--dir ~/clanker-drive] [--device NAME]
   clanker-drive sync [--drive SLUG]                  One-shot sync (all mounted drives, or one drive)
   clanker-drive daemon [--log-file FILE]             Run foreground live sync daemon
@@ -169,14 +169,18 @@ Flags:
 		return `Usage:
   clanker-drive drives [ls] [--json]
   clanker-drive drives mount <slug|id> [--dir PATH] [--ro] [--no-sync] [--json]
+  clanker-drive drives mount --all [--ro] [--no-sync] [--json]
   clanker-drive drives mount <slug> --url URL --token TOKEN [--dir PATH] [--ro] [--no-sync] [--json]
   clanker-drive drives unmount <slug|id> [--purge-local] [--json]
+  clanker-drive drives pause <slug|id> [--json]
+  clanker-drive drives resume <slug|id> [--json]
 
-List, mount, or unmount owned and shared drives for multi-drive sync.
+List, mount, unmount, pause, or resume owned and shared drives for multi-drive sync.
 Owned drives mount under ~/clanker-drive/<slug>/; shared drives mount under
 ~/clanker-drive/shared/<slug>/ (auto-disambiguated on slug collisions).
 
 Flags:
+  --all            Mount all available drives from Clanker Drive Cloud
   --dir PATH       Override local mount directory
   --url URL        Manual drive URL (for self-hosted or agent-token drives)
   --token TOKEN    Manual drive bearer token
@@ -252,7 +256,7 @@ Aliases: tree
 List live files in the drive, optionally filtered by path prefix.
 
 Flags:
-  -l, --long       Include seq, storage (inline/r2), size, content-type, and updated_at
+  -l, --long       Include seq, storage (inline/r2), size, content-type, updated_at, and updated_by
   --json           Output JSON
 
 Examples:
@@ -1153,47 +1157,61 @@ func cmdStatusMulti(ctx context.Context, cfg config.Config, driveSelector string
 	mounts := cfg.EffectiveMounts()
 
 	type mountStatus struct {
-		ID           string            `json:"id"`
-		Slug         string            `json:"slug"`
-		Name         string            `json:"name,omitempty"`
-		Role         string            `json:"role,omitempty"`
-		Scope        string            `json:"scope,omitempty"`
-		IsShared     bool              `json:"is_shared,omitempty"`
-		Dir          string            `json:"dir"`
-		URL          string            `json:"url"`
-		LocalSeq     int64             `json:"local_seq"`
-		TrackedFiles int               `json:"tracked_files"`
-		Conflicts    []string          `json:"conflicts,omitempty"`
-		DaemonDrive  *daemon.DriveStatus `json:"daemon_drive,omitempty"`
+		ID                 string              `json:"id"`
+		Slug               string              `json:"slug"`
+		Name               string              `json:"name,omitempty"`
+		Role               string              `json:"role,omitempty"`
+		Scope              string              `json:"scope,omitempty"`
+		IsShared           bool                `json:"is_shared,omitempty"`
+		Paused             bool                `json:"paused,omitempty"`
+		Dir                string              `json:"dir"`
+		URL                string              `json:"url"`
+		LocalSeq           int64               `json:"local_seq"`
+		TrackedFiles       int                 `json:"tracked_files"`
+		UnpushedLocalEdits int                 `json:"unpushed_local_edits,omitempty"`
+		Conflicts          []string            `json:"conflicts,omitempty"`
+		DaemonDrive        *daemon.DriveStatus `json:"daemon_drive,omitempty"`
 	}
 	var outMounts []mountStatus
 	for _, m := range mounts {
 		dStateDir := cfg.DriveStateDir(m)
 		man, _ := kbsync.LoadManifest(dStateDir)
 		var conflicts []string
-		if _, err := os.Stat(m.Dir); err == nil {
-			if eng, err := kbsync.NewEngine(nil, m.Dir, dStateDir, cfg.Device); err == nil {
-				conflicts = eng.ListConflicts()
-			}
-		}
-		ms := mountStatus{
-			ID:           m.ID,
-			Slug:         m.Slug,
-			Name:         m.Name,
-			Role:         m.Role,
-			Scope:        m.Scope,
-			IsShared:     m.IsShared,
-			Dir:          m.Dir,
-			URL:          m.URL,
-			LocalSeq:     man.LastSeq,
-			TrackedFiles: len(man.Files),
-			Conflicts:    conflicts,
-		}
+		unpushedRO := 0
+		isRO := m.IsReadOnly()
+		var daemonDrive *daemon.DriveStatus
 		if hasStatus {
 			if ds, ok := st.Drives[config.SanitizeDriveKey(m.ID, m.Slug)]; ok {
 				cp := ds
-				ms.DaemonDrive = &cp
+				daemonDrive = &cp
+				if strings.EqualFold(ds.Scope, "ro") {
+					isRO = true
+				}
 			}
+		}
+		if _, err := os.Stat(m.Dir); err == nil {
+			if eng, err := kbsync.NewEngine(nil, m.Dir, dStateDir, cfg.Device); err == nil {
+				conflicts = eng.ListConflicts()
+				if isRO {
+					unpushedRO = eng.CountUnpushedLocalEdits()
+				}
+			}
+		}
+		ms := mountStatus{
+			ID:                 m.ID,
+			Slug:               m.Slug,
+			Name:               m.Name,
+			Role:               m.Role,
+			Scope:              m.Scope,
+			IsShared:           m.IsShared,
+			Paused:             m.Paused,
+			Dir:                m.Dir,
+			URL:                m.URL,
+			LocalSeq:           man.LastSeq,
+			TrackedFiles:       len(man.Files),
+			UnpushedLocalEdits: unpushedRO,
+			Conflicts:          conflicts,
+			DaemonDrive:        daemonDrive,
 		}
 		outMounts = append(outMounts, ms)
 	}
@@ -1226,11 +1244,16 @@ func cmdStatusMulti(ctx context.Context, cfg config.Config, driveSelector string
 			label = "shared/" + label
 		}
 		dState := "idle"
-		if ms.DaemonDrive != nil {
+		if ms.Paused {
+			dState = "paused"
+		} else if ms.DaemonDrive != nil {
 			dState = ms.DaemonDrive.State
 		}
 		fmt.Printf("  %-22s [%s] %-12s seq %-6d (%d files)  %s\n",
 			stripControlChars(label), stripControlChars(scope), stripControlChars(dState), ms.LocalSeq, ms.TrackedFiles, stripControlChars(ms.Dir))
+		if ms.UnpushedLocalEdits > 0 {
+			fmt.Printf("    read-only: %d local edit(s) not pushed to server\n", ms.UnpushedLocalEdits)
+		}
 		if ms.DaemonDrive != nil && ms.DaemonDrive.LastError != "" {
 			fmt.Printf("    error: %s\n", stripControlChars(ms.DaemonDrive.LastError))
 		}
@@ -1246,8 +1269,10 @@ func cmdStatusSingle(ctx context.Context, cfg config.Config, daemonStateDir stri
 	m, _ := kbsync.LoadManifest(cfg.StateDir)
 
 	var conflicts []string
+	var statusEng *kbsync.Engine
 	if _, err := os.Stat(cfg.Dir); err == nil {
 		if eng, err := kbsync.NewEngine(nil, cfg.Dir, cfg.StateDir, cfg.Device); err == nil {
+			statusEng = eng
 			conflicts = eng.ListConflicts()
 		}
 	}
@@ -1266,29 +1291,51 @@ func cmdStatusSingle(ctx context.Context, cfg config.Config, daemonStateDir stri
 		}
 	}
 
+	paused := len(cfg.Drives) == 1 && cfg.Drives[0].Paused
+	unpushedRO := 0
+	isRO := (serverHealth != nil && strings.EqualFold(serverHealth.Scope, "ro")) ||
+		(len(cfg.Drives) == 1 && cfg.Drives[0].IsReadOnly())
+	if isRO && statusEng != nil {
+		unpushedRO = statusEng.CountUnpushedLocalEdits()
+	}
+
 	if jsonOut {
-		printJSON(map[string]any{
-			"version":           version,
-			"dir":               cfg.Dir,
-			"url":               cfg.URL,
-			"local_seq":         m.LastSeq,
-			"tracked_files":     len(m.Files),
-			"daemon_installed":  daemon.ServiceInstalled(),
-			"daemon_running":    running,
-			"daemon_status":     st,
-			"conflicts":         conflicts,
-			"server_health":     serverHealth,
-			"server_error":      serverErr,
-		})
+		out := map[string]any{
+			"version":          version,
+			"dir":              cfg.Dir,
+			"url":              cfg.URL,
+			"local_seq":        m.LastSeq,
+			"tracked_files":    len(m.Files),
+			"daemon_installed": daemon.ServiceInstalled(),
+			"daemon_running":   running,
+			"daemon_status":    st,
+			"conflicts":        conflicts,
+			"server_health":    serverHealth,
+			"server_error":     serverErr,
+		}
+		if paused {
+			out["paused"] = true
+		}
+		if unpushedRO > 0 {
+			out["unpushed_local_edits"] = unpushedRO
+		}
+		printJSON(out)
 		return
 	}
 
 	fmt.Printf("clanker-drive v%s | dir: %s | local seq: %d (%d tracked files)\n",
 		version, cfg.Dir, m.LastSeq, len(m.Files))
+	if paused {
+		fmt.Printf("drive: paused (run 'clanker-drive drives resume %s' to resume syncing)\n",
+			stripControlChars(cfg.Drives[0].DisplayName()))
+	}
 	if running {
 		fmt.Printf("daemon: running (%s, pid %d)\n", st.State, st.PID)
 	} else {
 		fmt.Printf("daemon: stopped (service installed: %v)\n", daemon.ServiceInstalled())
+	}
+	if unpushedRO > 0 {
+		fmt.Printf("read-only: %d local edit(s) not pushed to server\n", unpushedRO)
 	}
 	if serverHealth != nil {
 		blobInfo := "blobs: disabled (UTF-8 <= 2 MiB)"
@@ -1354,7 +1401,14 @@ func cmdLS(ctx context.Context, api *client.Client, args []string, globalJSON bo
 			if storage == "" {
 				storage = "inline"
 			}
-			fmt.Printf("seq %-6d %-6s %9s  %-24s  %s  %s\n", f.Seq, storage, humanBytes(f.Size), ctShort, f.UpdatedAt, f.Path)
+			actor := stripControlChars(f.UpdatedBy)
+			if actor != "" {
+				fmt.Printf("seq %-6d %-6s %9s  %-24s  %s  (%s)  %s\n",
+					f.Seq, storage, humanBytes(f.Size), ctShort, f.UpdatedAt, actor, f.Path)
+			} else {
+				fmt.Printf("seq %-6d %-6s %9s  %-24s  %s  %s\n",
+					f.Seq, storage, humanBytes(f.Size), ctShort, f.UpdatedAt, f.Path)
+			}
 		} else {
 			fmt.Println(f.Path)
 		}
@@ -2004,7 +2058,7 @@ func cmdHistory(ctx context.Context, api *client.Client, args []string, globalJS
 		if ctShort == "" {
 			ctShort = "text/plain"
 		}
-		fmt.Printf("seq %-6d %-6s %9s  %-22s  %s  (%s)\n", v.Seq, tag, humanBytes(v.Size), ctShort, v.UpdatedAt, v.UpdatedBy)
+		fmt.Printf("seq %-6d %-6s %9s  %-22s  %s  (%s)\n", v.Seq, tag, humanBytes(v.Size), ctShort, v.UpdatedAt, stripControlChars(v.UpdatedBy))
 	}
 }
 

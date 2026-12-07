@@ -20,8 +20,11 @@ func drivesUsage() {
 	fmt.Fprint(os.Stderr, `Usage:
   clanker-drive drives [ls] [--json]
   clanker-drive drives mount <slug|id> [--dir PATH] [--ro] [--no-sync] [--json]
+  clanker-drive drives mount --all [--ro] [--no-sync] [--json]
   clanker-drive drives mount <slug> --url URL --token TOKEN [--dir PATH] [--ro] [--no-sync] [--json]
   clanker-drive drives unmount <slug|id> [--purge-local] [--json]
+  clanker-drive drives pause <slug|id> [--json]
+  clanker-drive drives resume <slug|id> [--json]
 `)
 }
 
@@ -43,8 +46,14 @@ func cmdDrives(ctx context.Context, cfg config.Config, args []string, globalJSON
 		case "unmount", "rm", "remove":
 			sub = "unmount"
 			subArgs = args[1:]
+		case "pause":
+			sub = "pause"
+			subArgs = args[1:]
+		case "resume", "unpause":
+			sub = "resume"
+			subArgs = args[1:]
 		default:
-			fmt.Fprintf(os.Stderr, "unknown drives subcommand: %s (expected ls|mount|unmount)\n", args[0])
+			fmt.Fprintf(os.Stderr, "unknown drives subcommand: %s (expected ls|mount|unmount|pause|resume)\n", args[0])
 			drivesUsage()
 			os.Exit(2)
 		}
@@ -57,6 +66,10 @@ func cmdDrives(ctx context.Context, cfg config.Config, args []string, globalJSON
 		cmdDrivesMount(ctx, cfg, subArgs, globalJSON)
 	case "unmount":
 		cmdDrivesUnmount(ctx, cfg, subArgs, globalJSON)
+	case "pause":
+		cmdDrivesSetPaused(cfg, subArgs, true, globalJSON)
+	case "resume":
+		cmdDrivesSetPaused(cfg, subArgs, false, globalJSON)
 	}
 }
 
@@ -256,7 +269,7 @@ func cmdDrivesMount(ctx context.Context, cfg config.Config, args []string, globa
 	flagArgs, posArgs, subJSON := splitArgs(
 		args,
 		map[string]bool{"dir": true, "url": true, "token": true},
-		map[string]bool{"ro": true, "no-sync": true},
+		map[string]bool{"ro": true, "no-sync": true, "all": true},
 		false,
 	)
 	jsonOut := globalJSON || subJSON
@@ -266,7 +279,16 @@ func cmdDrivesMount(ctx context.Context, cfg config.Config, args []string, globa
 	tokenFlag := fs.String("token", "", "Manual drive bearer token (optional when logged into cloud)")
 	roFlag := fs.Bool("ro", false, "Mount as read-only (pull-only)")
 	noSync := fs.Bool("no-sync", false, "Skip initial one-shot sync after mounting")
+	allFlag := fs.Bool("all", false, "Mount all available drives from Clanker Drive Cloud")
 	_ = fs.Parse(flagArgs)
+
+	if *allFlag {
+		if *urlFlag != "" || *tokenFlag != "" || *dirFlag != "" || len(posArgs) > 0 {
+			die(errors.New("--all cannot be combined with a drive selector, --url, --token, or --dir"))
+		}
+		cmdDrivesMountAll(ctx, cfg, *roFlag, *noSync, jsonOut)
+		return
+	}
 
 	if len(posArgs) == 0 {
 		drivesUsage()
@@ -589,6 +611,284 @@ func cmdDrivesUnmount(ctx context.Context, cfg config.Config, args []string, glo
 			stripControlChars(target.DisplayName()), stripControlChars(target.ID), stripControlChars(target.Dir))
 	} else {
 		fmt.Printf("Unmounted %s (%s). Local files kept at %s\n",
+			stripControlChars(target.DisplayName()), stripControlChars(target.ID), stripControlChars(target.Dir))
+	}
+}
+
+func cmdDrivesMountAll(ctx context.Context, cfg config.Config, roFlag, noSync, jsonOut bool) {
+	if cfg.Cloud == nil || cfg.Cloud.URL == "" || cfg.Cloud.Token == "" {
+		die(errors.New("not logged into Clanker Drive Cloud (run 'clanker-drive login' first)"))
+	}
+	next := cfg
+	if next.RootDir == "" {
+		next.RootDir = config.DefaultMultiDriveRootDir()
+	}
+	next.Drives = append([]config.DriveMount(nil), cfg.Drives...)
+
+	// If migrating a legacy v1 single-drive config to multi-drive, preserve the existing mount
+	// (manifest.json is copied after validation + config.Save succeed).
+	var migratedLegacyMount *config.DriveMount
+	if len(next.Drives) == 0 && next.URL != "" && next.Token != "" {
+		legacyMount := config.DriveMount{
+			ID:               "default",
+			Slug:             "default",
+			URL:              next.URL,
+			Token:            next.Token,
+			Dir:              next.Dir,
+			MaxSyncFileBytes: next.MaxSyncFileBytes,
+		}
+		next.Drives = append(next.Drives, legacyMount)
+		next.URL = ""
+		next.Token = ""
+		next.Dir = ""
+		if next.DefaultDrive == "" {
+			next.DefaultDrive = "default"
+		}
+		migratedLegacyMount = &legacyMount
+	}
+
+	existingByID := make(map[string]bool, len(next.Drives))
+	existingDirs := make([]string, 0, len(next.Drives))
+	for _, m := range next.Drives {
+		existingByID[m.ID] = true
+		existingDirs = append(existingDirs, m.Dir)
+	}
+
+	canonRoot := config.CanonicalMountPath(next.EffectiveRootDir())
+	for _, ex := range existingDirs {
+		if config.SameOrNestedPath(config.CanonicalMountPath(ex), canonRoot) {
+			die(fmt.Errorf("cannot auto-place mounts under %s because an existing drive is mounted at %s",
+				next.EffectiveRootDir(), ex))
+		}
+	}
+
+	cloudAPI := client.New(next.Cloud.URL, next.Cloud.Token)
+	listResp, err := cloudAPI.ListDrives(ctx)
+	if err != nil {
+		die(fmt.Errorf("list remote drives: %s", stripControlChars(err.Error())))
+	}
+
+	type rejectedDrive struct {
+		ID    string `json:"id"`
+		Slug  string `json:"slug,omitempty"`
+		Error string `json:"error"`
+	}
+	var added []config.DriveMount
+	skipped := []string{}
+	var rejected []rejectedDrive
+	for _, remote := range listResp.Drives {
+		if existingByID[remote.ID] {
+			skipped = append(skipped, remote.ID)
+			continue
+		}
+		if err := validateCloudURL(next.Cloud.URL, remote.URL, "drive url"); err != nil {
+			rejected = append(rejected, rejectedDrive{
+				ID:    remote.ID,
+				Slug:  remote.Slug,
+				Error: err.Error(),
+			})
+			continue
+		}
+		scope := remote.Scope
+		if scope == "" {
+			if strings.EqualFold(remote.Role, "viewer") {
+				scope = "ro"
+			} else {
+				scope = "rw"
+			}
+		}
+		if roFlag {
+			scope = "ro"
+		}
+		dir := config.DefaultMountDir(next.EffectiveRootDir(), remote.Slug, remote.ID, remote.OwnerEmail, remote.IsShared, existingDirs)
+		m := config.DriveMount{
+			ID:         remote.ID,
+			Slug:       remote.Slug,
+			Name:       remote.Name,
+			URL:        strings.TrimRight(strings.TrimSpace(remote.URL), "/"),
+			Dir:        dir,
+			Role:       remote.Role,
+			Scope:      scope,
+			IsShared:   remote.IsShared,
+			OwnerEmail: remote.OwnerEmail,
+		}
+		next.Drives = append(next.Drives, m)
+		existingDirs = append(existingDirs, dir)
+		existingByID[m.ID] = true
+		added = append(added, m)
+		if next.DefaultDrive == "" && !m.IsShared {
+			next.DefaultDrive = m.ID
+		}
+	}
+
+	if len(added) > 0 {
+		if err := config.ValidateMountDirs(next.Drives); err != nil {
+			die(errors.New(stripControlChars(err.Error())))
+		}
+		if err := config.Save(next); err != nil {
+			die(err)
+		}
+		// Best-effort copy of legacy manifest.json after config.Save succeeds so the migrated mount does not re-sync from seq 0.
+		if migratedLegacyMount != nil {
+			oldManifest := filepath.Join(cfg.StateDir, "manifest.json")
+			newStateDir := next.DriveStateDir(*migratedLegacyMount)
+			newManifest := filepath.Join(newStateDir, "manifest.json")
+			if _, err := os.Stat(newManifest); os.IsNotExist(err) {
+				if data, err := os.ReadFile(oldManifest); err == nil {
+					if os.MkdirAll(newStateDir, 0o700) == nil {
+						_ = os.WriteFile(newManifest, data, 0o600)
+					}
+				}
+			}
+		}
+	}
+
+	type mountSyncResult struct {
+		Drive   config.DriveMount `json:"drive"`
+		Summary *kbsync.Summary   `json:"sync,omitempty"`
+		Error   string            `json:"error,omitempty"`
+	}
+	results := make([]mountSyncResult, 0, len(added))
+	hadSyncErr := false
+	for _, m := range added {
+		tok := next.EffectiveToken(m)
+		if !m.IsReadOnly() && ctx.Err() == nil {
+			seedDefaultIgnoreForMount(m.URL, tok, m.Dir)
+		}
+		res := mountSyncResult{Drive: m.Redacted()}
+		if !noSync {
+			api := client.New(m.URL, tok)
+			eng, err := kbsync.NewEngine(api, m.Dir, next.DriveStateDir(m), next.Device)
+			if err != nil {
+				res.Error = err.Error()
+				hadSyncErr = true
+			} else {
+				eng.MaxSyncFileBytes = next.EffectiveMaxSyncFileBytesFor(m)
+				eng.ReadOnly = m.IsReadOnly()
+				sum, err := eng.SyncAllLocked(ctx)
+				if err != nil {
+					res.Error = err.Error()
+					hadSyncErr = true
+				} else {
+					res.Summary = &sum
+				}
+			}
+		}
+		results = append(results, res)
+	}
+
+	if len(added) > 0 {
+		_ = daemon.ReloadIfRunning(next.StateDir)
+	}
+
+	hadErr := hadSyncErr || len(rejected) > 0
+	if jsonOut {
+		out := map[string]any{
+			"mounted":         results,
+			"already_mounted": skipped,
+		}
+		if len(rejected) > 0 {
+			out["rejected"] = rejected
+		}
+		printJSON(out)
+		if hadErr {
+			os.Exit(1)
+		}
+		return
+	}
+
+	if len(added) == 0 && len(rejected) == 0 {
+		if len(listResp.Drives) == 0 {
+			fmt.Println("No drives available on your account.")
+		} else {
+			fmt.Printf("All %d available drive(s) are already mounted.\n", len(skipped))
+		}
+		return
+	}
+	for _, r := range results {
+		fmt.Printf("Mounted %s (%s) -> %s [%s]\n",
+			stripControlChars(r.Drive.DisplayName()),
+			stripControlChars(r.Drive.ID),
+			stripControlChars(r.Drive.Dir),
+			stripControlChars(r.Drive.Scope),
+		)
+		if r.Error != "" {
+			fmt.Fprintf(os.Stderr, "  sync error: %s\n", stripControlChars(r.Error))
+		} else if r.Summary != nil {
+			fmt.Printf("  synced (seq %d): pulled %d, pushed %d, deleted %d\n",
+				r.Summary.LastSeq, r.Summary.Pulled, r.Summary.Pushed, r.Summary.Deleted)
+		}
+	}
+	for _, rej := range rejected {
+		label := rej.Slug
+		if label == "" {
+			label = rej.ID
+		}
+		fmt.Fprintf(os.Stderr, "Skipped %s (%s): %s\n",
+			stripControlChars(label), stripControlChars(rej.ID), stripControlChars(rej.Error))
+	}
+	if len(skipped) > 0 {
+		fmt.Printf("(%d drive(s) were already mounted)\n", len(skipped))
+	}
+	if hadErr {
+		os.Exit(1)
+	}
+}
+
+func cmdDrivesSetPaused(cfg config.Config, args []string, paused bool, globalJSON bool) {
+	flagArgs, posArgs, subJSON := splitArgs(args, nil, nil, false)
+	jsonOut := globalJSON || subJSON
+	name := "drives pause"
+	if !paused {
+		name = "drives resume"
+	}
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	if err := fs.Parse(flagArgs); err != nil {
+		os.Exit(2)
+	}
+	if len(posArgs) != 1 {
+		drivesUsage()
+		os.Exit(2)
+	}
+	if len(cfg.Drives) == 0 {
+		die(errors.New("no multi-drive mounts configured"))
+	}
+	target, err := cfg.ResolveMount(posArgs[0], "")
+	if err != nil {
+		die(err)
+	}
+	next := cfg
+	next.Drives = append([]config.DriveMount(nil), cfg.Drives...)
+	matched := false
+	for i := range next.Drives {
+		if next.Drives[i].ID == target.ID && next.Drives[i].Dir == target.Dir {
+			next.Drives[i].Paused = paused
+			target = next.Drives[i]
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		die(fmt.Errorf("drive %q is not a configured mount in config.json (unset CLANKER_DRIVE_URL/CLANKER_DRIVE_TOKEN to manage mounted drives)", posArgs[0]))
+	}
+	if err := config.Save(next); err != nil {
+		die(err)
+	}
+	_ = daemon.ReloadIfRunning(next.StateDir)
+
+	if jsonOut {
+		printJSON(map[string]any{
+			"drive":  target.Redacted(),
+			"paused": paused,
+		})
+		return
+	}
+	if paused {
+		fmt.Printf("Paused %s (%s). Local files remain at %s\n",
+			stripControlChars(target.DisplayName()), stripControlChars(target.ID), stripControlChars(target.Dir))
+	} else {
+		fmt.Printf("Resumed %s (%s) -> %s\n",
 			stripControlChars(target.DisplayName()), stripControlChars(target.ID), stripControlChars(target.Dir))
 	}
 }

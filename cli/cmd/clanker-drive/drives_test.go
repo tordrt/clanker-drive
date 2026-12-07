@@ -1,11 +1,20 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
 	"clanker-drive/internal/client"
+	"clanker-drive/internal/config"
 )
 
 func TestExtractDriveFlag(t *testing.T) {
@@ -71,5 +80,217 @@ func TestMatchRemoteDrive(t *testing.T) {
 	d, err = matchRemoteDrive(drives, "drv_4")
 	if err != nil || d.ID != "drv_4" {
 		t.Fatalf("expected drv_4 by ID, got %+v (err=%v)", d, err)
+	}
+}
+
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	os.Stdout = w
+	defer func() { os.Stdout = old }()
+
+	fn()
+	_ = w.Close()
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, r)
+	_ = r.Close()
+	return buf.String()
+}
+
+func TestDrivesPauseResumeAndStatus(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("CLANKER_DRIVE_CONFIG", filepath.Join(home, ".config", "clanker-drive", "config.json"))
+	t.Setenv("CLANKER_DRIVE_URL", "")
+	t.Setenv("CLANKER_DRIVE_TOKEN", "")
+
+	driveDir := filepath.Join(home, "clanker-drive", "personal")
+	if err := os.MkdirAll(driveDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(driveDir, "local-note.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	stateDir := filepath.Join(home, ".config", "clanker-drive")
+	cfg := config.Config{
+		RootDir:      filepath.Join(home, "clanker-drive"),
+		StateDir:     stateDir,
+		Device:       "test-dev",
+		DefaultDrive: "drv_1",
+		Drives: []config.DriveMount{
+			{
+				ID:    "drv_1",
+				Slug:  "personal",
+				Name:  "Personal",
+				URL:   "https://drive.example.com/d/drv_1",
+				Token: "secret-tok-123",
+				Dir:   driveDir,
+				Scope: "ro",
+			},
+		},
+	}
+	if err := config.Save(cfg); err != nil {
+		t.Fatalf("config.Save: %v", err)
+	}
+
+	// Pause via cmdDrivesSetPaused
+	out := captureStdout(t, func() {
+		cmdDrivesSetPaused(cfg, []string{"personal"}, true, true)
+	})
+	var pauseResp struct {
+		Drive  config.DriveMount `json:"drive"`
+		Paused bool              `json:"paused"`
+	}
+	if err := json.Unmarshal([]byte(out), &pauseResp); err != nil {
+		t.Fatalf("unmarshal pause json: %v (out=%q)", err, out)
+	}
+	if !pauseResp.Paused || !pauseResp.Drive.Paused {
+		t.Fatalf("expected paused=true, got %+v", pauseResp)
+	}
+	if pauseResp.Drive.Token != "" {
+		t.Fatalf("expected redacted token in JSON output, got %q", pauseResp.Drive.Token)
+	}
+
+	loaded, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if len(loaded.Drives) != 1 || !loaded.Drives[0].Paused {
+		t.Fatalf("expected paused persisted in config.json, got %+v", loaded.Drives)
+	}
+
+	// Single-drive status on paused ro mount should report paused=true and unpushed_local_edits=1.
+	scoped := scopedDriveConfig(loaded, loaded.Drives[0])
+	scoped.URL = "" // skip live server health request
+	statusOut := captureStdout(t, func() {
+		cmdStatusSingle(context.Background(), scoped, loaded.StateDir, true)
+	})
+	var statusResp map[string]any
+	if err := json.Unmarshal([]byte(statusOut), &statusResp); err != nil {
+		t.Fatalf("unmarshal status json: %v (out=%q)", err, statusOut)
+	}
+	if pausedVal, _ := statusResp["paused"].(bool); !pausedVal {
+		t.Fatalf("expected paused=true in single status JSON, got %v", statusResp["paused"])
+	}
+	if unpushed, _ := statusResp["unpushed_local_edits"].(float64); unpushed != 1 {
+		t.Fatalf("expected unpushed_local_edits=1, got %v", statusResp["unpushed_local_edits"])
+	}
+
+	// Resume
+	_ = captureStdout(t, func() {
+		cmdDrivesSetPaused(loaded, []string{"personal"}, false, true)
+	})
+	loaded2, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load after resume: %v", err)
+	}
+	if loaded2.Drives[0].Paused {
+		t.Fatalf("expected paused=false after resume")
+	}
+}
+
+func TestDrivesMountAll(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("CLANKER_DRIVE_CONFIG", filepath.Join(home, ".config", "clanker-drive", "config.json"))
+	t.Setenv("CLANKER_DRIVE_URL", "")
+	t.Setenv("CLANKER_DRIVE_TOKEN", "")
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/drives" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"drives": []map[string]any{
+					{
+						"id":          "drv_own",
+						"slug":        "personal",
+						"name":        "Personal",
+						"role":        "owner",
+						"scope":       "rw",
+						"is_shared":   false,
+						"owner_email": "me@example.com",
+						"url":         srvURL + "/d/drv_own",
+					},
+					{
+						"id":          "drv_shared",
+						"slug":        "team",
+						"name":        "Team",
+						"role":        "viewer",
+						"scope":       "ro",
+						"is_shared":   true,
+						"owner_email": "alice@example.com",
+						"url":         srvURL + "/d/drv_shared",
+					},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	cfg := config.Config{
+		RootDir:  filepath.Join(home, "clanker-drive"),
+		StateDir: filepath.Join(home, ".config", "clanker-drive"),
+		Device:   "test-dev",
+		Cloud: &config.CloudAuth{
+			URL:   srvURL,
+			Token: "acct-tok-secret",
+		},
+	}
+	if err := config.Save(cfg); err != nil {
+		t.Fatalf("config.Save: %v", err)
+	}
+
+	// First mount --all --no-sync --json
+	out1 := captureStdout(t, func() {
+		cmdDrivesMountAll(context.Background(), cfg, false, true, true)
+	})
+	var res1 struct {
+		Mounted []struct {
+			Drive config.DriveMount `json:"drive"`
+		} `json:"mounted"`
+		AlreadyMounted []string `json:"already_mounted"`
+	}
+	if err := json.Unmarshal([]byte(out1), &res1); err != nil {
+		t.Fatalf("unmarshal mount --all: %v (out=%q)", err, out1)
+	}
+	if len(res1.Mounted) != 2 {
+		t.Fatalf("expected 2 mounted drives, got %d", len(res1.Mounted))
+	}
+	if res1.AlreadyMounted == nil || len(res1.AlreadyMounted) != 0 {
+		t.Fatalf("expected empty non-nil already_mounted slice, got %#v", res1.AlreadyMounted)
+	}
+	for _, m := range res1.Mounted {
+		if m.Drive.Token != "" {
+			t.Fatalf("expected redacted token, got %q", m.Drive.Token)
+		}
+	}
+
+	// Second mount --all should skip both already-mounted drives.
+	loaded, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	out2 := captureStdout(t, func() {
+		cmdDrivesMountAll(context.Background(), loaded, false, true, true)
+	})
+	var res2 struct {
+		Mounted        []any    `json:"mounted"`
+		AlreadyMounted []string `json:"already_mounted"`
+	}
+	if err := json.Unmarshal([]byte(out2), &res2); err != nil {
+		t.Fatalf("unmarshal second mount --all: %v (out=%q)", err, out2)
+	}
+	if len(res2.Mounted) != 0 || len(res2.AlreadyMounted) != 2 {
+		t.Fatalf("expected 0 mounted and 2 already_mounted, got %+v", res2)
 	}
 }
