@@ -77,36 +77,27 @@ func DetectContentType(relPath string, sniff []byte, isUTF8 bool) string {
 	return "application/octet-stream"
 }
 
-// IsIgnoredName reports whether a single path segment (file or directory name)
-// should be ignored by the watcher and sync scanner.
-func IsIgnoredName(name string) bool {
+// IsHardIgnoredName reports whether a single path segment is a protocol-level
+// reserved/temp name that must never be synced regardless of `.clankerignore`.
+func IsHardIgnoredName(name string) bool {
 	if name == "" || name == "." || name == ".." {
 		return true
 	}
 	lower := strings.ToLower(name)
-	switch lower {
-	case ".git", ".ds_store", "thumbs.db", ".spotlight-v100", ".trashes":
-		return true
-	}
-	if strings.HasPrefix(lower, ".cd-tmp-") || strings.HasPrefix(name, ".#") {
-		return true
-	}
-	if strings.HasSuffix(lower, ".swp") || strings.HasSuffix(lower, ".swo") ||
-		strings.HasSuffix(lower, ".tmp") || strings.HasSuffix(name, "~") {
-		return true
-	}
-	return false
+	return lower == ".git" || strings.HasPrefix(lower, ".cd-tmp-")
 }
 
-// IsIgnoredRelPath reports whether any segment in a relative path is ignored.
-func IsIgnoredRelPath(rel string) bool {
-	slashed := strings.ReplaceAll(filepath.ToSlash(rel), "\\", "/")
-	for _, seg := range strings.Split(slashed, "/") {
-		if IsIgnoredName(seg) {
-			return true
-		}
+// IsIgnoredName reports whether a single path segment is ignored by the default rules.
+func IsIgnoredName(name string) bool {
+	if IsHardIgnoredName(name) {
+		return true
 	}
-	return false
+	return defaultIgnoreMatcher.Match(name, false) || defaultIgnoreMatcher.Match(name, true)
+}
+
+// IsIgnoredRelPath reports whether rel is ignored by the default rules.
+func IsIgnoredRelPath(rel string) bool {
+	return defaultIgnoreMatcher.Match(rel, false)
 }
 
 // IsInvalidCrossOSSegment checks for Windows-illegal characters, trailing dots/spaces,
@@ -139,7 +130,7 @@ func NormalizeRelPath(rel string) (string, error) {
 		}
 	}
 	for _, seg := range strings.Split(p, "/") {
-		if seg == "" || seg == "." || seg == ".." || IsIgnoredName(seg) || IsInvalidCrossOSSegment(seg) {
+		if seg == "" || seg == "." || seg == ".." || IsHardIgnoredName(seg) || IsInvalidCrossOSSegment(seg) {
 			return "", fmt.Errorf("invalid or ignored path segment %q", seg)
 		}
 	}

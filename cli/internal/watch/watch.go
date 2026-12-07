@@ -24,6 +24,7 @@ type Watcher struct {
 	debounce    time.Duration
 	fsw         *fsnotify.Watcher
 	watchedDirs map[string]struct{}
+	ignore      *kbsync.IgnoreMatcher
 	out         chan Batch
 	logger      *slog.Logger
 }
@@ -39,11 +40,13 @@ func New(root string, debounce time.Duration, logger *slog.Logger) (*Watcher, er
 	if err != nil {
 		return nil, err
 	}
+	cleanRoot := filepath.Clean(root)
 	w := &Watcher{
-		root:        filepath.Clean(root),
+		root:        cleanRoot,
 		debounce:    debounce,
 		fsw:         fsw,
 		watchedDirs: make(map[string]struct{}),
+		ignore:      kbsync.LoadIgnoreFile(cleanRoot),
 		out:         make(chan Batch, 16),
 		logger:      logger,
 	}
@@ -62,12 +65,12 @@ func (w *Watcher) Close() error {
 	return w.fsw.Close()
 }
 
-func (w *Watcher) relPath(abs string) (string, bool) {
+func (w *Watcher) relPath(abs string, isDir bool) (string, bool) {
 	rel, err := filepath.Rel(w.root, abs)
 	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
 		return "", false
 	}
-	if kbsync.IsIgnoredRelPath(rel) {
+	if w.ignore.Match(rel, isDir) {
 		return "", false
 	}
 	return rel, true
@@ -79,7 +82,7 @@ func (w *Watcher) relPath(abs string) (string, bool) {
 func (w *Watcher) addDirRecursive(dir string, discoveredFiles *[]string) error {
 	dir = filepath.Clean(dir)
 	if dir != w.root {
-		if _, ok := w.relPath(dir); !ok {
+		if _, ok := w.relPath(dir, true); !ok {
 			return nil
 		}
 	}
@@ -113,21 +116,20 @@ func (w *Watcher) addDirRecursive(dir string, discoveredFiles *[]string) error {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if kbsync.IsIgnoredName(name) {
-			continue
-		}
 		if entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		child := filepath.Join(dir, name)
+		rel, ok := w.relPath(child, entry.IsDir())
+		if !ok {
+			continue
+		}
 		if entry.IsDir() {
 			if err := w.addDirRecursive(child, discoveredFiles); err != nil {
 				w.logger.Warn("watch add subdir failed", "dir", child, "err", err)
 			}
 		} else if discoveredFiles != nil {
-			if rel, ok := w.relPath(child); ok {
-				*discoveredFiles = append(*discoveredFiles, rel)
-			}
+			*discoveredFiles = append(*discoveredFiles, rel)
 		}
 	}
 	return nil
@@ -148,11 +150,33 @@ func (w *Watcher) removeDirPrefix(dir string) bool {
 }
 
 func (w *Watcher) rewalkWatches() {
+	// Prune watches on directories that are now ignored or no longer exist.
+	for watched := range w.watchedDirs {
+		if watched == w.root {
+			continue
+		}
+		if _, ok := w.relPath(watched, true); !ok {
+			_ = w.fsw.Remove(watched)
+			delete(w.watchedDirs, watched)
+			continue
+		}
+		if info, statErr := os.Lstat(watched); statErr != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			_ = w.fsw.Remove(watched)
+			delete(w.watchedDirs, watched)
+		}
+	}
+
 	_ = filepath.WalkDir(w.root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || p == w.root {
 			return nil
 		}
-		if kbsync.IsIgnoredName(d.Name()) || d.Type()&os.ModeSymlink != 0 {
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if _, ok := w.relPath(p, d.IsDir()); !ok {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -174,6 +198,7 @@ func (w *Watcher) Run(ctx context.Context) {
 
 	pending := make(map[string]struct{})
 	fullRescan := false
+	ignoreDirty := false
 	var timer *time.Timer
 	var timerCh <-chan time.Time
 
@@ -193,6 +218,11 @@ func (w *Watcher) Run(ctx context.Context) {
 	}
 
 	flush := func() {
+		if ignoreDirty {
+			w.ignore = kbsync.LoadIgnoreFile(w.root)
+			w.rewalkWatches()
+			ignoreDirty = false
+		}
 		if !fullRescan && len(pending) == 0 {
 			return
 		}
@@ -253,8 +283,12 @@ func (w *Watcher) Run(ctx context.Context) {
 				}
 			}
 
-			rel, ok := w.relPath(abs)
-			if !ok {
+			// Reload `.clankerignore` (debounced) when edited, created, or removed.
+			if rawRel, relErr := filepath.Rel(w.root, abs); relErr == nil &&
+				strings.EqualFold(filepath.ToSlash(rawRel), kbsync.IgnoreFileName) {
+				ignoreDirty = true
+				fullRescan = true
+				armTimer()
 				continue
 			}
 
@@ -265,6 +299,9 @@ func (w *Watcher) Run(ctx context.Context) {
 						continue
 					}
 					if info.IsDir() {
+						if _, ok := w.relPath(abs, true); !ok {
+							continue
+						}
 						var found []string
 						if err := w.addDirRecursive(abs, &found); err != nil {
 							w.logger.Warn("watch add dir failed", "dir", abs, "err", err)
@@ -278,6 +315,11 @@ func (w *Watcher) Run(ctx context.Context) {
 						continue
 					}
 				}
+			}
+
+			rel, ok := w.relPath(abs, false)
+			if !ok {
+				continue
 			}
 
 			if ev.Has(fsnotify.Create) || ev.Has(fsnotify.Write) || ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {

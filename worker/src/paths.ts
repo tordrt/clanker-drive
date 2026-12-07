@@ -74,7 +74,7 @@ export function normalizePath(input: unknown): { path: string; pathLower: string
       throw new DriveError(400, "invalid_path", `reserved device name '${seg}'`);
     }
     const lower = seg.toLowerCase();
-    if (lower === ".git" || lower === ".ds_store" || lower === "thumbs.db" || lower.startsWith(".cd-tmp-")) {
+    if (lower === ".git" || lower.startsWith(".cd-tmp-")) {
       throw new DriveError(400, "invalid_path", `reserved path segment '${seg}'`);
     }
   }

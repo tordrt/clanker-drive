@@ -527,29 +527,63 @@ func (e *Engine) PullRemote(ctx context.Context) (createdConflicts []string, pul
 	}
 	defer root.Close()
 
+	ignore := LoadIgnoreFileRoot(root)
+
+	applyOne := func(ch client.FileRecord, advanceSeq bool) error {
+		cPath, didPull, didDel, err := e.applyRemoteChange(ctx, root, ch, ignore)
+		if err != nil {
+			return err
+		}
+		if cPath != "" {
+			createdConflicts = append(createdConflicts, cPath)
+		}
+		if didPull {
+			pulled++
+		}
+		if didDel {
+			deleted++
+		}
+		if advanceSeq && ch.Seq > e.Manifest.LastSeq {
+			e.Manifest.LastSeq = ch.Seq
+		}
+		return nil
+	}
+
 	for {
 		resp, err := e.Client.GetChanges(ctx, e.Manifest.LastSeq, 100, 4*1024*1024)
 		if err != nil {
 			return createdConflicts, pulled, deleted, err
 		}
 
-		for _, ch := range resp.Changes {
-			cPath, didPull, didDel, err := e.applyRemoteChange(ctx, root, ch)
-			if err != nil {
+		// Apply `.clankerignore` changes first in the batch and reload rules so subsequent
+		// changes in the same page (e.g. initial clone of a custom-configured drive) see them.
+		// Do not advance LastSeq during Pass 1 so a transient error in Pass 2 never skips earlier seqs.
+		appliedIdx := make(map[int]struct{})
+		var maxPass1Seq int64
+		for i, ch := range resp.Changes {
+			if normPath, pathErr := NormalizeRelPath(ch.Path); pathErr == nil &&
+				strings.EqualFold(normPath, IgnoreFileName) {
+				if err := applyOne(ch, false); err != nil {
+					return createdConflicts, pulled, deleted, err
+				}
+				ignore = LoadIgnoreFileRoot(root)
+				appliedIdx[i] = struct{}{}
+				if ch.Seq > maxPass1Seq {
+					maxPass1Seq = ch.Seq
+				}
+			}
+		}
+
+		for i, ch := range resp.Changes {
+			if _, done := appliedIdx[i]; done {
+				continue
+			}
+			if err := applyOne(ch, true); err != nil {
 				return createdConflicts, pulled, deleted, err
 			}
-			if cPath != "" {
-				createdConflicts = append(createdConflicts, cPath)
-			}
-			if didPull {
-				pulled++
-			}
-			if didDel {
-				deleted++
-			}
-			if ch.Seq > e.Manifest.LastSeq {
-				e.Manifest.LastSeq = ch.Seq
-			}
+		}
+		if maxPass1Seq > e.Manifest.LastSeq {
+			e.Manifest.LastSeq = maxPass1Seq
 		}
 
 		if !resp.HasMore {
@@ -612,7 +646,7 @@ func (e *Engine) writeRemoteRecord(ctx context.Context, root *os.Root, normPath 
 	return actualHash, nil
 }
 
-func (e *Engine) applyRemoteChange(ctx context.Context, root *os.Root, ch client.FileRecord) (conflictPath string, pulled bool, deleted bool, err error) {
+func (e *Engine) applyRemoteChange(ctx context.Context, root *os.Root, ch client.FileRecord, ignore *IgnoreMatcher) (conflictPath string, pulled bool, deleted bool, err error) {
 	// Validate remote path before touching the local filesystem (blocks path traversal
 	// and OS-unrepresentable names without stalling LastSeq).
 	normPath, pathErr := NormalizeRelPath(ch.Path)
@@ -623,6 +657,15 @@ func (e *Engine) applyRemoteChange(ctx context.Context, root *os.Root, ch client
 			return "", false, false, nil
 		}
 		e.Skipped[ch.Path] = "invalid-remote-path: " + pathErr.Error()
+		return "", false, false, nil
+	}
+
+	// Respect `.clankerignore` on pull so remote updates/deletes never overwrite, remove,
+	// or leak locally ignored files via `.conflict-*` copies.
+	if ignore != nil && ignore.Match(normPath, false) {
+		if ch.Deleted {
+			delete(e.Manifest.Files, normPath)
+		}
 		return "", false, false, nil
 	}
 
@@ -843,6 +886,8 @@ func (e *Engine) PushAll(ctx context.Context) (Summary, error) {
 	}
 	defer root.Close()
 
+	ignore := LoadIgnoreFileRoot(root)
+
 	seen := make(map[string]struct{})
 	actualByNorm := make(map[string]string)
 	var diskPaths []string
@@ -855,14 +900,14 @@ func (e *Engine) PushAll(ctx context.Context) (Summary, error) {
 			return nil
 		}
 		name := d.Name()
-		if IsIgnoredName(name) {
+		rel, err := filepath.Rel(e.SyncDir, full)
+		if err != nil {
+			return nil
+		}
+		if ignore.Match(rel, d.IsDir()) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
-			return nil
-		}
-		rel, err := filepath.Rel(e.SyncDir, full)
-		if err != nil {
 			return nil
 		}
 		// Never follow symlinks.
@@ -900,9 +945,13 @@ func (e *Engine) PushAll(ctx context.Context) (Summary, error) {
 	sort.Strings(diskPaths)
 
 	// Detect local deletions (in manifest, absent at exact case on disk).
+	// Paths ignored by `.clankerignore` are left untouched remotely rather than deleted.
 	var deletedPaths []string
 	for p := range e.Manifest.Files {
 		if _, ok := seen[p]; !ok {
+			if ignore.Match(p, false) {
+				continue
+			}
 			deletedPaths = append(deletedPaths, p)
 		}
 	}
@@ -939,10 +988,14 @@ func (e *Engine) PushAll(ctx context.Context) (Summary, error) {
 		}
 	}
 
-	// Clean stale local Skipped entries for files no longer on disk, preserving
-	// remote-origin invalid-remote-path entries until tombstoned remotely.
+	// Clean stale local Skipped entries for files no longer on disk or newly ignored,
+	// preserving remote-origin invalid-remote-path entries until tombstoned remotely.
 	for p, reason := range e.Skipped {
 		if strings.HasPrefix(reason, "invalid-remote-path:") {
+			continue
+		}
+		if ignore.Match(p, false) || ignore.Match(p, true) {
+			delete(e.Skipped, p)
 			continue
 		}
 		if _, _, exists, _, lErr := findActualCasePath(root, p); lErr == nil && !exists {
@@ -966,11 +1019,16 @@ func (e *Engine) PushPaths(ctx context.Context, relPaths []string) (Summary, err
 	}
 	defer root.Close()
 
+	ignore := LoadIgnoreFileRoot(root)
+
 	uniq := make(map[string]struct{}, len(relPaths))
 	var ordered []string
 	for _, raw := range relPaths {
 		p, err := NormalizeRelPath(raw)
 		if err != nil {
+			continue
+		}
+		if ignore.Match(p, false) {
 			continue
 		}
 		if _, ok := uniq[p]; !ok {
@@ -1312,22 +1370,23 @@ func (e *Engine) pushOneAttempt(ctx context.Context, root *os.Root, normPath, kn
 
 // ListConflicts scans SyncDir for any existing *.conflict-* files.
 func (e *Engine) ListConflicts() []string {
+	ignore := LoadIgnoreFile(e.SyncDir)
 	var out []string
 	_ = filepath.WalkDir(e.SyncDir, func(full string, d fs.DirEntry, err error) error {
 		if err != nil || full == e.SyncDir {
 			return nil
 		}
-		if IsIgnoredName(d.Name()) {
+		rel, err := filepath.Rel(e.SyncDir, full)
+		if err != nil {
+			return nil
+		}
+		if ignore.Match(rel, d.IsDir()) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
 		if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		rel, err := filepath.Rel(e.SyncDir, full)
-		if err != nil {
 			return nil
 		}
 		normRel := norm.NFC.String(filepath.ToSlash(rel))

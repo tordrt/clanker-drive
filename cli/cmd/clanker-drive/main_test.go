@@ -1,8 +1,16 @@
 package main
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
+
+	"clanker-drive/internal/config"
+	kbsync "clanker-drive/internal/sync"
 )
 
 func TestSplitArgsEdgeCases(t *testing.T) {
@@ -76,5 +84,51 @@ func TestSplitArgsEdgeCases(t *testing.T) {
 	)
 	if !reflect.DeepEqual(flags, []string{"-l"}) || !reflect.DeepEqual(pos, []string{"photos/"}) {
 		t.Fatalf("unexpected ls splitArgs: flags=%v pos=%v", flags, pos)
+	}
+}
+
+func TestSeedDefaultIgnoreIfFresh(t *testing.T) {
+	var latestSeq int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/health" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"latest_seq": latestSeq})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	// 1. Fresh drive (latest_seq == 0) seeds `.clankerignore`.
+	freshDir := t.TempDir()
+	cfg := config.Config{URL: srv.URL, Token: "tok", Dir: freshDir}
+	if !seedDefaultIgnoreIfFresh(cfg) {
+		t.Fatal("expected seedDefaultIgnoreIfFresh=true on fresh drive")
+	}
+	data, err := os.ReadFile(filepath.Join(freshDir, kbsync.IgnoreFileName))
+	if err != nil {
+		t.Fatalf("expected .clankerignore written: %v", err)
+	}
+	if string(data) != kbsync.DefaultClankerIgnore {
+		t.Fatalf("seeded content mismatch")
+	}
+
+	// 2. Re-running when `.clankerignore` already exists returns false without overwriting.
+	_ = os.WriteFile(filepath.Join(freshDir, kbsync.IgnoreFileName), []byte("custom\n"), 0o644)
+	if seedDefaultIgnoreIfFresh(cfg) {
+		t.Fatal("expected false when .clankerignore already exists")
+	}
+	data, _ = os.ReadFile(filepath.Join(freshDir, kbsync.IgnoreFileName))
+	if string(data) != "custom\n" {
+		t.Fatalf("existing .clankerignore was overwritten: %q", string(data))
+	}
+
+	// 3. Existing drive (latest_seq > 0) does NOT seed `.clankerignore`.
+	latestSeq = 5
+	existingDir := t.TempDir()
+	if seedDefaultIgnoreIfFresh(config.Config{URL: srv.URL, Token: "tok", Dir: existingDir}) {
+		t.Fatal("expected false on non-empty drive (latest_seq > 0)")
+	}
+	if _, err := os.Stat(filepath.Join(existingDir, kbsync.IgnoreFileName)); !os.IsNotExist(err) {
+		t.Fatal("expected .clankerignore not created on existing drive")
 	}
 }

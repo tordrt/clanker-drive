@@ -383,17 +383,71 @@ func cmdInit(cfg config.Config, args []string, globalJSON bool) {
 	if err := config.Save(next); err != nil {
 		die(err)
 	}
+
+	// On a brand-new empty drive (latest_seq == 0), seed the root `.clankerignore`
+	// with the default rules if it doesn't exist locally yet. Existing drives pull
+	// their `.clankerignore` from the server on first sync to avoid conflicts.
+	seededIgnore := seedDefaultIgnoreIfFresh(next)
+
 	if jsonOut {
 		printJSON(map[string]any{
-			"config_path": config.ConfigPath(),
-			"url":         next.URL,
-			"dir":         next.Dir,
-			"device":      next.Device,
+			"config_path":          config.ConfigPath(),
+			"url":                  next.URL,
+			"dir":                  next.Dir,
+			"device":               next.Device,
+			"seeded_clankerignore": seededIgnore,
 		})
 	} else {
 		fmt.Printf("Saved config to %s\n  url:    %s\n  dir:    %s\n  device: %s\n",
 			config.ConfigPath(), next.URL, next.Dir, next.Device)
+		if seededIgnore {
+			fmt.Printf("  ignore: %s (seeded defaults)\n", filepath.Join(next.Dir, kbsync.IgnoreFileName))
+		}
 	}
+}
+
+func seedDefaultIgnoreIfFresh(cfg config.Config) bool {
+	if cfg.Dir == "" {
+		return false
+	}
+	ignorePath := filepath.Join(cfg.Dir, kbsync.IgnoreFileName)
+	if _, err := os.Lstat(ignorePath); err == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	h, err := client.New(cfg.URL, cfg.Token).Health(ctx)
+	if err != nil || h.LatestSeq != 0 {
+		return false
+	}
+	if err := os.MkdirAll(cfg.Dir, 0o755); err != nil {
+		return false
+	}
+	root, err := os.OpenRoot(cfg.Dir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	if _, err := root.Lstat(kbsync.IgnoreFileName); err == nil {
+		return false
+	}
+	tmpName := fmt.Sprintf(".cd-tmp-init-%d", time.Now().UnixNano())
+	f, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return false
+	}
+	_, writeErr := f.WriteString(kbsync.DefaultClankerIgnore)
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if writeErr != nil || syncErr != nil || closeErr != nil {
+		_ = root.Remove(tmpName)
+		return false
+	}
+	if err := root.Rename(tmpName, kbsync.IgnoreFileName); err != nil {
+		_ = root.Remove(tmpName)
+		return false
+	}
+	return true
 }
 
 func cmdSync(ctx context.Context, cfg config.Config, api *client.Client, jsonOut bool) {
