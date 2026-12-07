@@ -620,4 +620,115 @@ test("multi-host sync: network partition, .clankerignore E2E, 3+ hosts/RO, and S
     ).json();
     assert.equal(h2.latest_seq, h1.latest_seq, "no echo loops across 4 active daemons");
   });
+
+  // -------------------------------------------------------------------------
+  // 5. Cross-directory moves, folder renames, and offline move vs. remote edit
+  // -------------------------------------------------------------------------
+  await t.test("cross-directory moves, folder renames, and offline move vs remote edit", async () => {
+    const moveBin = crypto.randomBytes(64 * 1024);
+    hostA.writeFile("moves/src/note.md", "cross-dir inline note\n");
+    hostA.writeFile("moves/src/blob.bin", moveBin);
+    hostA.writeFile("moves/folder-a/one.md", "folder file one\n");
+    hostA.writeFile("moves/folder-a/sub/two.md", "folder file two\n");
+    hostA.writeFile("moves/offline.md", "offline v1\n");
+
+    await waitUntil(
+      () =>
+        hostB.exists("moves/src/note.md") &&
+        hostB.exists("moves/src/blob.bin") &&
+        hostB.readBytes("moves/src/blob.bin").equals(moveBin) &&
+        hostB.exists("moves/folder-a/one.md") &&
+        hostB.exists("moves/folder-a/sub/two.md") &&
+        hostB.exists("moves/offline.md"),
+      12_000,
+      "initial move test files synced to host-b",
+      diag,
+    );
+
+    // 1. Live cross-directory move of inline + R2 binary on host-a.
+    fs.mkdirSync(hostA.filePath("moves/dst"), { recursive: true });
+    fs.renameSync(hostA.filePath("moves/src/note.md"), hostA.filePath("moves/dst/note.md"));
+    fs.renameSync(hostA.filePath("moves/src/blob.bin"), hostA.filePath("moves/dst/blob.bin"));
+
+    await waitUntil(
+      () =>
+        !hostB.exists("moves/src/note.md") &&
+        !hostB.exists("moves/src/blob.bin") &&
+        hostB.exists("moves/dst/note.md") &&
+        hostB.readText("moves/dst/note.md") === "cross-dir inline note\n" &&
+        hostB.exists("moves/dst/blob.bin") &&
+        hostB.readBytes("moves/dst/blob.bin").equals(moveBin),
+      12_000,
+      "cross-dir inline and R2 moves converged on host-b",
+      diag,
+    );
+
+    // Verify server recorded the destination as R2 storage (0-byte metadata move).
+    const movedBlobMeta = await (
+      await fetch(`${baseUrl}/v1/file?path=${encodeURIComponent("moves/dst/blob.bin")}`, {
+        headers: { Authorization: `Bearer ${RO_TOKEN}` },
+      })
+    ).json();
+    assert.equal(movedBlobMeta.storage, "r2");
+
+    // 2. Live folder rename on host-a.
+    fs.renameSync(hostA.filePath("moves/folder-a"), hostA.filePath("moves/folder-b"));
+    await waitUntil(
+      () =>
+        !hostB.exists("moves/folder-a/one.md") &&
+        !hostB.exists("moves/folder-a/sub/two.md") &&
+        hostB.exists("moves/folder-b/one.md") &&
+        hostB.readText("moves/folder-b/one.md") === "folder file one\n" &&
+        hostB.exists("moves/folder-b/sub/two.md") &&
+        hostB.readText("moves/folder-b/sub/two.md") === "folder file two\n",
+      12_000,
+      "folder rename converged on host-b",
+      diag,
+    );
+
+    // 3. Offline partition: host-b moves moves/offline.md -> moves/archived/offline.md
+    //    while host-a edits moves/offline.md. Both must survive after reconnect.
+    proxyB.disconnect();
+    await waitUntil(
+      () => hostB.readStatus()?.state === "reconnecting",
+      8_000,
+      "host-b enters reconnecting before offline move",
+      diag,
+    );
+
+    hostA.writeFile("moves/offline.md", "offline remote edit v2\n");
+    await waitUntil(
+      async () => {
+        const r = await fetch(`${baseUrl}/v1/file?path=${encodeURIComponent("moves/offline.md")}`, {
+          headers: { Authorization: `Bearer ${RO_TOKEN}` },
+        });
+        if (!r.ok) return false;
+        const f = await r.json();
+        return f.content === "offline remote edit v2\n";
+      },
+      8_000,
+      "host-a edit to moves/offline.md committed while host-b is offline",
+      diag,
+    );
+
+    fs.mkdirSync(hostB.filePath("moves/archived"), { recursive: true });
+    fs.renameSync(hostB.filePath("moves/offline.md"), hostB.filePath("moves/archived/offline.md"));
+
+    proxyB.reconnect();
+    await waitUntil(
+      () =>
+        hostB.readStatus()?.state === "connected" &&
+        hostB.exists("moves/offline.md") &&
+        hostB.readText("moves/offline.md") === "offline remote edit v2\n" &&
+        hostB.exists("moves/archived/offline.md") &&
+        hostB.readText("moves/archived/offline.md") === "offline v1\n" &&
+        hostA.exists("moves/offline.md") &&
+        hostA.readText("moves/offline.md") === "offline remote edit v2\n" &&
+        hostA.exists("moves/archived/offline.md") &&
+        hostA.readText("moves/archived/offline.md") === "offline v1\n",
+      15_000,
+      "offline move vs remote edit preserved both files on host-a and host-b",
+      diag,
+    );
+  });
 });

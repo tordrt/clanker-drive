@@ -877,6 +877,423 @@ func (e *Engine) handleCaseOnlyRenames(
 	return remainingDeleted, nil
 }
 
+type plannedMove struct {
+	oldPath  string
+	newPath  string
+	oldEntry ManifestEntry
+	newState localFileState
+}
+
+func commonSuffixSegmentsParts(pa, pb []string) int {
+	i, j := len(pa)-1, len(pb)-1
+	n := 0
+	for i >= 0 && j >= 0 && pa[i] == pb[j] {
+		n++
+		i--
+		j--
+	}
+	return n
+}
+
+const maxQuadraticMovePairs = 10_000
+
+// planContentMoves pairs manifest-tracked deletedPaths with untracked presentPaths
+// that have identical SHA-256 content so cross-directory moves and renames can use
+// POST /v1/move instead of DELETE + PUT.
+func (e *Engine) planContentMoves(
+	root *os.Root,
+	deletedPaths []string,
+	presentPaths []string,
+	actualByNorm map[string]string,
+) (moves []plannedMove, unpairedDeleted []string, err error) {
+	if len(deletedPaths) == 0 || len(presentPaths) == 0 {
+		return nil, deletedPaths, nil
+	}
+
+	var newPaths []string
+	for _, np := range presentPaths {
+		if _, tracked := e.Manifest.Files[np]; !tracked {
+			newPaths = append(newPaths, np)
+		}
+	}
+	if len(newPaths) == 0 {
+		return nil, deletedPaths, nil
+	}
+
+	delByHash := make(map[string][]string, len(deletedPaths))
+	delSizes := make(map[int64]struct{}, len(deletedPaths))
+	canFilterBySize := true
+	for _, dp := range deletedPaths {
+		entry, tracked := e.Manifest.Files[dp]
+		if !tracked || entry.Hash == "" {
+			continue
+		}
+		delByHash[entry.Hash] = append(delByHash[entry.Hash], dp)
+		if entry.ModTime == 0 {
+			canFilterBySize = false
+		} else {
+			delSizes[entry.Size] = struct{}{}
+		}
+	}
+	if len(delByHash) == 0 {
+		return nil, deletedPaths, nil
+	}
+
+	newByHash := make(map[string][]string)
+	newStates := make(map[string]localFileState)
+	for _, np := range newPaths {
+		knownActual := ""
+		if actualByNorm != nil {
+			knownActual = actualByNorm[np]
+		}
+		// Skip streaming SHA-256 hashing when all deleted entries have known sizes
+		// and this untracked file's size cannot match any deleted file.
+		if canFilterBySize && knownActual != "" {
+			if info, statErr := root.Lstat(knownActual); statErr == nil && info.Mode().IsRegular() {
+				if _, ok := delSizes[info.Size()]; !ok {
+					continue
+				}
+			}
+		}
+		st, readErr := readLocalStateKnown(root, np, knownActual)
+		if readErr != nil {
+			return nil, nil, readErr
+		}
+		if !st.exists || !st.exactCase || st.isSymlink || !st.isRegular || st.tooLarge || st.hash == "" {
+			continue
+		}
+		if _, hasDel := delByHash[st.hash]; !hasDel {
+			continue
+		}
+		newStates[np] = st
+		newByHash[st.hash] = append(newByHash[st.hash], np)
+	}
+	if len(newByHash) == 0 {
+		return nil, deletedPaths, nil
+	}
+
+	hashes := make([]string, 0, len(newByHash))
+	for h := range newByHash {
+		hashes = append(hashes, h)
+	}
+	sort.Strings(hashes)
+
+	type candidatePair struct {
+		oldPath      string
+		newPath      string
+		sameBase     int
+		commonSuffix int
+		sameDir      int
+	}
+
+	pairedDel := make(map[string]struct{})
+	matchGroup := func(dels, news []string) {
+		if len(dels) == 0 || len(news) == 0 {
+			return
+		}
+		// Fast linear fallback when a hash has too many identical files for O(D*N) scoring.
+		if len(dels)*len(news) > maxQuadraticMovePairs {
+			usedDel := make(map[string]struct{}, len(dels))
+			usedNew := make(map[string]struct{}, len(news))
+			newsByBase := make(map[string][]string)
+			for _, n := range news {
+				b := path.Base(n)
+				newsByBase[b] = append(newsByBase[b], n)
+			}
+			for _, d := range dels {
+				b := path.Base(d)
+				bucket := newsByBase[b]
+				if len(bucket) == 0 {
+					continue
+				}
+				n := bucket[0]
+				newsByBase[b] = bucket[1:]
+				usedDel[d] = struct{}{}
+				usedNew[n] = struct{}{}
+				pairedDel[d] = struct{}{}
+				moves = append(moves, plannedMove{
+					oldPath:  d,
+					newPath:  n,
+					oldEntry: e.Manifest.Files[d],
+					newState: newStates[n],
+				})
+			}
+			// Pair any remaining unmatched non-empty files deterministically in sorted order.
+			if newStates[news[0]].size > 0 {
+				var remDels, remNews []string
+				for _, d := range dels {
+					if _, ok := usedDel[d]; !ok {
+						remDels = append(remDels, d)
+					}
+				}
+				for _, n := range news {
+					if _, ok := usedNew[n]; !ok {
+						remNews = append(remNews, n)
+					}
+				}
+				for i := 0; i < len(remDels) && i < len(remNews); i++ {
+					d, n := remDels[i], remNews[i]
+					pairedDel[d] = struct{}{}
+					moves = append(moves, plannedMove{
+						oldPath:  d,
+						newPath:  n,
+						oldEntry: e.Manifest.Files[d],
+						newState: newStates[n],
+					})
+				}
+			}
+			return
+		}
+
+		delParts := make([][]string, len(dels))
+		delBases := make([]string, len(dels))
+		delDirs := make([]string, len(dels))
+		for i, d := range dels {
+			delParts[i] = strings.Split(d, "/")
+			delBases[i] = delParts[i][len(delParts[i])-1]
+			delDirs[i] = path.Dir(d)
+		}
+		newParts := make([][]string, len(news))
+		newBases := make([]string, len(news))
+		newDirs := make([]string, len(news))
+		for j, n := range news {
+			newParts[j] = strings.Split(n, "/")
+			newBases[j] = newParts[j][len(newParts[j])-1]
+			newDirs[j] = path.Dir(n)
+		}
+
+		candidates := make([]candidatePair, 0, len(dels)*len(news))
+		for i, d := range dels {
+			for j, n := range news {
+				sameBase := 0
+				if delBases[i] == newBases[j] {
+					sameBase = 1
+				}
+				sameDir := 0
+				if delDirs[i] == newDirs[j] {
+					sameDir = 1
+				}
+				candidates = append(candidates, candidatePair{
+					oldPath:      d,
+					newPath:      n,
+					sameBase:     sameBase,
+					commonSuffix: commonSuffixSegmentsParts(delParts[i], newParts[j]),
+					sameDir:      sameDir,
+				})
+			}
+		}
+
+		sort.Slice(candidates, func(i, j int) bool {
+			a, b := candidates[i], candidates[j]
+			if a.sameBase != b.sameBase {
+				return a.sameBase > b.sameBase
+			}
+			if a.commonSuffix != b.commonSuffix {
+				return a.commonSuffix > b.commonSuffix
+			}
+			if a.sameDir != b.sameDir {
+				return a.sameDir > b.sameDir
+			}
+			if a.oldPath != b.oldPath {
+				return a.oldPath < b.oldPath
+			}
+			return a.newPath < b.newPath
+		})
+
+		usedDel := make(map[string]struct{}, len(dels))
+		usedNew := make(map[string]struct{}, len(news))
+		for _, c := range candidates {
+			if _, ok := usedDel[c.oldPath]; ok {
+				continue
+			}
+			if _, ok := usedNew[c.newPath]; ok {
+				continue
+			}
+			usedDel[c.oldPath] = struct{}{}
+			usedNew[c.newPath] = struct{}{}
+			pairedDel[c.oldPath] = struct{}{}
+			moves = append(moves, plannedMove{
+				oldPath:  c.oldPath,
+				newPath:  c.newPath,
+				oldEntry: e.Manifest.Files[c.oldPath],
+				newState: newStates[c.newPath],
+			})
+		}
+	}
+
+	for _, h := range hashes {
+		dels := delByHash[h]
+		news := newByHash[h]
+		if newStates[news[0]].size == 0 {
+			// Partition 0-byte files by basename before pairing so unrelated empty files
+			// (e.g. .gitkeep vs __init__.py) are never cross-matched or quadratically scored.
+			delByBase := make(map[string][]string)
+			for _, d := range dels {
+				b := path.Base(d)
+				delByBase[b] = append(delByBase[b], d)
+			}
+			newByBase := make(map[string][]string)
+			for _, n := range news {
+				b := path.Base(n)
+				newByBase[b] = append(newByBase[b], n)
+			}
+			bases := make([]string, 0, len(newByBase))
+			for b := range newByBase {
+				if len(delByBase[b]) > 0 {
+					bases = append(bases, b)
+				}
+			}
+			sort.Strings(bases)
+			for _, b := range bases {
+				matchGroup(delByBase[b], newByBase[b])
+			}
+			continue
+		}
+		matchGroup(dels, news)
+	}
+
+	if len(moves) == 0 {
+		return nil, deletedPaths, nil
+	}
+
+	// Execute deeper source paths first so moving a file out of a directory runs
+	// before moving another file to occupy that directory's path.
+	sort.Slice(moves, func(i, j int) bool {
+		di := strings.Count(moves[i].oldPath, "/")
+		dj := strings.Count(moves[j].oldPath, "/")
+		if di != dj {
+			return di > dj
+		}
+		if moves[i].oldPath != moves[j].oldPath {
+			return moves[i].oldPath < moves[j].oldPath
+		}
+		return moves[i].newPath < moves[j].newPath
+	})
+
+	unpairedDeleted = make([]string, 0, len(deletedPaths)-len(pairedDel))
+	for _, dp := range deletedPaths {
+		if _, ok := pairedDel[dp]; !ok {
+			unpairedDeleted = append(unpairedDeleted, dp)
+		}
+	}
+	return moves, unpairedDeleted, nil
+}
+
+// executeContentMoves runs planned content-matched moves via POST /v1/move with
+// base_seq optimistic locking and handles 404/409 conflicts safely without data loss.
+func (e *Engine) executeContentMoves(
+	ctx context.Context,
+	root *os.Root,
+	moves []plannedMove,
+	sum *Summary,
+) (map[string]struct{}, error) {
+	if len(moves) == 0 {
+		return nil, nil
+	}
+
+	movedNew := make(map[string]struct{}, len(moves))
+
+	tryMove := func(m plannedMove, allowDefer bool) (deferred bool, err error) {
+		oldEntry, tracked := e.Manifest.Files[m.oldPath]
+		// If a mid-batch PullRemote already updated or removed oldPath (or reconciled
+		// newPath), skip the planned move so we never tombstone a newer remote edit.
+		if !tracked || oldEntry.Seq != m.oldEntry.Seq || oldEntry.Hash != m.oldEntry.Hash {
+			return false, nil
+		}
+		if _, dstTracked := e.Manifest.Files[m.newPath]; dstTracked {
+			return false, nil
+		}
+		resp, moveErr := e.Client.MoveFileWithBaseSeq(ctx, m.oldPath, m.newPath, &oldEntry.Seq)
+		if moveErr == nil {
+			delete(e.Manifest.Files, m.oldPath)
+			delete(e.Skipped, m.oldPath)
+			delete(e.Skipped, m.newPath)
+			e.Manifest.Files[m.newPath] = ManifestEntry{
+				Seq:     resp.File.Seq,
+				Hash:    resp.File.Hash,
+				Size:    m.newState.size,
+				ModTime: m.newState.modTime.UnixNano(),
+			}
+			if resp.File.Seq == e.Manifest.LastSeq+2 || resp.File.Seq == e.Manifest.LastSeq+1 {
+				e.Manifest.LastSeq = resp.File.Seq
+			}
+			sum.Pushed++
+			movedNew[m.newPath] = struct{}{}
+			return false, nil
+		}
+
+		var apiErr *client.APIError
+		if !errors.As(moveErr, &apiErr) {
+			return false, moveErr
+		}
+
+		if apiErr.Status == 404 {
+			// Source was already deleted remotely: untrack oldPath and let pushOne upload newPath.
+			delete(e.Manifest.Files, m.oldPath)
+			delete(e.Skipped, m.oldPath)
+			return false, nil
+		}
+
+		if apiErr.Status == 409 && apiErr.Code == "path_conflict" {
+			if allowDefer {
+				return true, nil
+			}
+			// Persistent prefix collision: fall back to deleteOne + pushOne.
+			if err := e.deleteOne(ctx, m.oldPath, sum); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
+
+		if apiErr.Status == 409 && apiErr.Code == "conflict" {
+			conflicts, pulled, del, pullErr := e.PullRemote(ctx)
+			if pullErr != nil {
+				return false, pullErr
+			}
+			sum.Conflicts = append(sum.Conflicts, conflicts...)
+			sum.Pulled += pulled
+			sum.Deleted += del
+			for _, c := range conflicts {
+				if err := e.pushOne(ctx, root, c, "", sum); err != nil {
+					return false, err
+				}
+			}
+			if apiErr.ExistingPath != "" {
+				// Destination already existed remotely and has now been reconciled by PullRemote;
+				// remove oldPath remotely if it is still absent at exact case on disk.
+				if _, exactCase, exists, _, findErr := findActualCasePath(root, m.oldPath); findErr == nil && (!exists || !exactCase) {
+					if err := e.deleteOne(ctx, m.oldPath, sum); err != nil {
+						return false, err
+					}
+				}
+			}
+			// If source changed remotely (ExistingPath == ""), PullRemote restored remote's
+			// newer oldPath on disk; leaving newPath out of movedNew lets pushOne upload it.
+			return false, nil
+		}
+
+		return false, moveErr
+	}
+
+	var deferred []plannedMove
+	for _, m := range moves {
+		shouldDefer, err := tryMove(m, true)
+		if err != nil {
+			return movedNew, err
+		}
+		if shouldDefer {
+			deferred = append(deferred, m)
+		}
+	}
+	for _, m := range deferred {
+		if _, err := tryMove(m, false); err != nil {
+			return movedNew, err
+		}
+	}
+
+	return movedNew, nil
+}
+
 // PushAll walks SyncDir and pushes all local creations, edits, renames, and deletions.
 func (e *Engine) PushAll(ctx context.Context) (Summary, error) {
 	var sum Summary
@@ -963,15 +1380,30 @@ func (e *Engine) PushAll(ctx context.Context) (Summary, error) {
 		return sum, err
 	}
 
-	// Process deletions BEFORE creates/updates so replacing a file with a directory
-	// (or vice versa) never hits 409 path_conflict.
-	for _, p := range deletedPaths {
+	// Plan content-based moves/renames (matching SHA-256 of deleted tracked files to
+	// untracked files on disk) before executing true deletions.
+	plannedMoves, unpairedDeleted, err := e.planContentMoves(root, deletedPaths, diskPaths, actualByNorm)
+	if err != nil {
+		return sum, err
+	}
+
+	// Process true deletions BEFORE moves and creates/updates so replacing a file with
+	// a directory (or vice versa) never hits 409 path_conflict.
+	for _, p := range unpairedDeleted {
 		if err := e.deleteOne(ctx, p, &sum); err != nil {
 			return sum, err
 		}
 	}
 
+	movedNew, err := e.executeContentMoves(ctx, root, plannedMoves, &sum)
+	if err != nil {
+		return sum, err
+	}
+
 	for _, p := range diskPaths {
+		if _, wasMoved := movedNew[p]; wasMoved {
+			continue
+		}
 		// Fast-path stat cache in PushAll: skip re-hashing unchanged files when size + mtime match
 		// and mtime was at least 2s older than when the manifest was saved (classic racy-git check).
 		if entry, tracked := e.Manifest.Files[p]; tracked && entry.ModTime != 0 && e.Manifest.SavedAt > 0 {
@@ -1041,6 +1473,7 @@ func (e *Engine) PushPaths(ctx context.Context, relPaths []string) (Summary, err
 	var deletedPaths []string
 	var presentPaths []string
 	presentLowers := make(map[string]struct{})
+	actualByNorm := make(map[string]string)
 
 	for _, p := range ordered {
 		actualRel, exactCase, exists, isSym, findErr := findActualCasePath(root, p)
@@ -1081,6 +1514,7 @@ func (e *Engine) PushPaths(ctx context.Context, relPaths []string) (Summary, err
 		}
 		presentPaths = append(presentPaths, p)
 		presentLowers[strings.ToLower(p)] = struct{}{}
+		actualByNorm[p] = actualRel
 	}
 
 	// On case-insensitive filesystems, an fsnotify rename event may only fire for the new
@@ -1108,14 +1542,27 @@ func (e *Engine) PushPaths(ctx context.Context, relPaths []string) (Summary, err
 		return sum, err
 	}
 
-	// Process deletions BEFORE creates/updates.
-	for _, p := range deletedPaths {
+	plannedMoves, unpairedDeleted, err := e.planContentMoves(root, deletedPaths, presentPaths, actualByNorm)
+	if err != nil {
+		return sum, err
+	}
+
+	// Process true deletions BEFORE moves and creates/updates.
+	for _, p := range unpairedDeleted {
 		if err := e.deleteOne(ctx, p, &sum); err != nil {
 			return sum, err
 		}
 	}
 
+	movedNew, err := e.executeContentMoves(ctx, root, plannedMoves, &sum)
+	if err != nil {
+		return sum, err
+	}
+
 	for _, p := range presentPaths {
+		if _, wasMoved := movedNew[p]; wasMoved {
+			continue
+		}
 		if err := e.pushOne(ctx, root, p, "", &sum); err != nil {
 			return sum, err
 		}

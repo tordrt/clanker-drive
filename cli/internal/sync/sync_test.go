@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	gosync "sync"
@@ -58,6 +59,7 @@ func newMockServerOpts(enableR2 bool) (*mockServer, *httptest.Server) {
 					out = append(out, rec)
 				}
 			}
+			sort.Slice(out, func(i, j int) bool { return out[i].Seq < out[j].Seq })
 			_ = json.NewEncoder(w).Encode(client.ChangesResponse{
 				Changes:   out,
 				LatestSeq: ms.seq,
@@ -300,6 +302,35 @@ func newMockServerOpts(enableR2 bool) (*mockServer, *httptest.Server) {
 					},
 				})
 				return
+			}
+			toLower := strings.ToLower(body.To)
+			for k, v := range ms.files {
+				if v.Deleted || k == body.From {
+					continue
+				}
+				kLower := strings.ToLower(k)
+				if kLower == toLower {
+					w.WriteHeader(409)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"error": map[string]any{
+							"code":    "conflict",
+							"message": "destination already exists",
+							"details": map[string]any{"existing_path": k},
+						},
+					})
+					return
+				}
+				if strings.HasPrefix(kLower, toLower+"/") || strings.HasPrefix(toLower, kLower+"/") {
+					w.WriteHeader(409)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"error": map[string]any{
+							"code":    "path_conflict",
+							"message": "prefix collision",
+							"details": map[string]any{"conflicting_path": k},
+						},
+					})
+					return
+				}
 			}
 			ms.seq++
 			ms.files[body.From] = client.FileRecord{FileMeta: client.FileMeta{Path: body.From, Seq: ms.seq, Deleted: true}}
@@ -772,4 +803,504 @@ func TestConcurrentRemoteEditPlusLocalCaseOnlyRenameDoesNotOverwriteRemote(t *te
 	if rec := ms.files["Notes.md"]; rec.Content != "remote-v2\n" {
 		t.Fatalf("concurrent remote edit was lost! Notes.md=%+v, notes.md=%+v", rec, ms.files["notes.md"])
 	}
+}
+
+func TestCrossDirectoryMoveUsesPostMoveInlineAndR2(t *testing.T) {
+	ms, srv := newMockServerOpts(true)
+	defer srv.Close()
+
+	dir := t.TempDir()
+	stateDir := t.TempDir()
+	eng, err := NewEngine(client.New(srv.URL, "test-token"), dir, stateDir, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_ = os.MkdirAll(filepath.Join(dir, "a"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "a", "doc.md"), []byte("hello cross-dir\n"), 0o644)
+	binData := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02, 0xff, 0xfe}
+	_ = os.WriteFile(filepath.Join(dir, "a", "img.png"), binData, 0o644)
+	if _, err := eng.SyncAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Cross-directory move of inline text via PushPaths (simulating fsnotify batch).
+	_ = os.MkdirAll(filepath.Join(dir, "b"), 0o755)
+	if err := os.Rename(filepath.Join(dir, "a", "doc.md"), filepath.Join(dir, "b", "doc.md")); err != nil {
+		t.Fatal(err)
+	}
+	ms.mu.Lock()
+	ms.ops = nil
+	putBefore := ms.putHits
+	moveBefore := ms.moveHits
+	ms.mu.Unlock()
+
+	if _, err := eng.PushPaths(context.Background(), []string{"a/doc.md", "b/doc.md"}); err != nil {
+		t.Fatal(err)
+	}
+	ms.mu.Lock()
+	if ms.moveHits != moveBefore+1 || ms.putHits != putBefore {
+		t.Fatalf("expected 1 move and 0 puts for PushPaths cross-dir move, got moves=%d puts=%d ops=%v", ms.moveHits-moveBefore, ms.putHits-putBefore, ms.ops)
+	}
+	if !ms.files["a/doc.md"].Deleted || ms.files["b/doc.md"].Deleted || ms.files["b/doc.md"].Content != "hello cross-dir\n" {
+		t.Fatalf("unexpected server state after inline move: old=%+v new=%+v", ms.files["a/doc.md"], ms.files["b/doc.md"])
+	}
+	ms.mu.Unlock()
+
+	// 2. Cross-directory move of R2 binary via SyncAll (PushAll).
+	if err := os.Rename(filepath.Join(dir, "a", "img.png"), filepath.Join(dir, "b", "photo.png")); err != nil {
+		t.Fatal(err)
+	}
+	ms.mu.Lock()
+	ms.ops = nil
+	rawBefore := ms.rawPutHits
+	commitBefore := ms.commitHits
+	moveBefore = ms.moveHits
+	ms.mu.Unlock()
+
+	if _, err := eng.SyncAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ms.mu.Lock()
+	if ms.moveHits != moveBefore+1 || ms.rawPutHits != rawBefore || ms.commitHits != commitBefore {
+		t.Fatalf("expected 1 move and 0 raw/commit hits for R2 move, got ops=%v", ms.ops)
+	}
+	if !ms.files["a/img.png"].Deleted || ms.files["b/photo.png"].Deleted || ms.files["b/photo.png"].Storage != "r2" {
+		t.Fatalf("unexpected server state after R2 move: old=%+v new=%+v", ms.files["a/img.png"], ms.files["b/photo.png"])
+	}
+	opsAfterMove := len(ms.ops)
+	ms.mu.Unlock()
+
+	// 3. Subsequent SyncAll must be a 0-op no-op (no echo loop).
+	if _, err := eng.SyncAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ms.mu.Lock()
+	if len(ms.ops) != opsAfterMove {
+		t.Fatalf("expected no ops on follow-up SyncAll, got %v", ms.ops[opsAfterMove:])
+	}
+	ms.mu.Unlock()
+}
+
+func TestFolderRenameAndDuplicateContentTieBreaking(t *testing.T) {
+	ms, srv := newMockServer()
+	defer srv.Close()
+
+	dir := t.TempDir()
+	stateDir := t.TempDir()
+	eng, err := NewEngine(client.New(srv.URL, "test-token"), dir, stateDir, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_ = os.MkdirAll(filepath.Join(dir, "old", "s1"), 0o755)
+	_ = os.MkdirAll(filepath.Join(dir, "old", "s2"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "old", "s1", "same.md"), []byte("identical\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "old", "s2", "same.md"), []byte("identical\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "old", "s1", ".gitkeep"), []byte{}, 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "old", "empty-a.txt"), []byte{}, 0o644)
+	if _, err := eng.SyncAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rename folder old -> new, and replace empty-a.txt with differently-named 0-byte file.
+	if err := os.Rename(filepath.Join(dir, "old"), filepath.Join(dir, "new")); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(filepath.Join(dir, "new", "empty-a.txt"))
+	_ = os.WriteFile(filepath.Join(dir, "new", "empty-b.txt"), []byte{}, 0o644)
+
+	ms.mu.Lock()
+	ms.ops = nil
+	ms.mu.Unlock()
+
+	if _, err := eng.SyncAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	wantMoves := map[string]bool{
+		"MOV:old/s1/same.md->new/s1/same.md":   false,
+		"MOV:old/s2/same.md->new/s2/same.md":   false,
+		"MOV:old/s1/.gitkeep->new/s1/.gitkeep": false,
+	}
+	for _, op := range ms.ops {
+		if _, ok := wantMoves[op]; ok {
+			wantMoves[op] = true
+		}
+		if strings.HasPrefix(op, "MOV:old/empty-a.txt") {
+			t.Fatalf("0-byte file with different basename should not be paired as move: %v", ms.ops)
+		}
+	}
+	for op, seen := range wantMoves {
+		if !seen {
+			t.Fatalf("expected %s in ops=%v", op, ms.ops)
+		}
+	}
+}
+
+func TestCopyVsMoveAndMoveWithModify(t *testing.T) {
+	ms, srv := newMockServer()
+	defer srv.Close()
+
+	dir := t.TempDir()
+	stateDir := t.TempDir()
+	eng, err := NewEngine(client.New(srv.URL, "test-token"), dir, stateDir, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_ = os.WriteFile(filepath.Join(dir, "orig.md"), []byte("body-1\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "move-and-copy.md"), []byte("body-2\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "move-and-edit.md"), []byte("body-3\n"), 0o644)
+	if _, err := eng.SyncAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Pure copy: orig.md stays on disk -> must PUT copy.md (0 moves).
+	_ = os.WriteFile(filepath.Join(dir, "copy.md"), []byte("body-1\n"), 0o644)
+	// 2. Move + copy: move-and-copy.md -> moved.md + extra.md -> 1 MOVE + 1 PUT.
+	_ = os.Rename(filepath.Join(dir, "move-and-copy.md"), filepath.Join(dir, "moved.md"))
+	_ = os.WriteFile(filepath.Join(dir, "extra.md"), []byte("body-2\n"), 0o644)
+	// 3. Move + modify: move-and-edit.md -> edited.md with new content -> DEL + PUT.
+	_ = os.Remove(filepath.Join(dir, "move-and-edit.md"))
+	_ = os.WriteFile(filepath.Join(dir, "edited.md"), []byte("body-3-modified\n"), 0o644)
+
+	ms.mu.Lock()
+	ms.ops = nil
+	ms.moveHits = 0
+	ms.mu.Unlock()
+
+	if _, err := eng.SyncAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if ms.moveHits != 1 {
+		t.Fatalf("expected exactly 1 move, got %d (ops=%v)", ms.moveHits, ms.ops)
+	}
+	if !ms.files["move-and-edit.md"].Deleted || ms.files["edited.md"].Content != "body-3-modified\n" {
+		t.Fatalf("move+edit did not converge: old=%+v new=%+v", ms.files["move-and-edit.md"], ms.files["edited.md"])
+	}
+	if ms.files["orig.md"].Deleted || ms.files["copy.md"].Content != "body-1\n" {
+		t.Fatalf("pure copy failed: orig=%+v copy=%+v", ms.files["orig.md"], ms.files["copy.md"])
+	}
+	if ms.files["moved.md"].Content != "body-2\n" || ms.files["extra.md"].Content != "body-2\n" {
+		t.Fatalf("move+copy failed: moved=%+v extra=%+v", ms.files["moved.md"], ms.files["extra.md"])
+	}
+}
+
+func TestMove409ConflictsAnd404SourceDeleted(t *testing.T) {
+	t.Run("source edited remotely preserves both", func(t *testing.T) {
+		ms, srv := newMockServer()
+		defer srv.Close()
+
+		dir := t.TempDir()
+		stateDir := t.TempDir()
+		eng, err := NewEngine(client.New(srv.URL, "test-token"), dir, stateDir, "laptop")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_ = os.WriteFile(filepath.Join(dir, "a.md"), []byte("v1\n"), 0o644)
+		if _, err := eng.SyncAll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		// Remote edits a.md to v2 while local moves a.md -> b.md (v1).
+		ms.mu.Lock()
+		ms.seq++
+		ms.files["a.md"] = client.FileRecord{
+			FileMeta: client.FileMeta{Path: "a.md", Hash: SHA256Hex([]byte("remote-v2\n")), Size: 10, Seq: ms.seq},
+			Content:  "remote-v2\n",
+		}
+		ms.mu.Unlock()
+
+		if err := os.Rename(filepath.Join(dir, "a.md"), filepath.Join(dir, "b.md")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng.PushPaths(context.Background(), []string{"a.md", "b.md"}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Remote's v2 at a.md must be restored locally & kept on server, and b.md (v1) pushed.
+		gotA, err := os.ReadFile(filepath.Join(dir, "a.md"))
+		if err != nil || string(gotA) != "remote-v2\n" {
+			t.Fatalf("expected a.md restored to remote-v2, got err=%v content=%q", err, string(gotA))
+		}
+		ms.mu.Lock()
+		defer ms.mu.Unlock()
+		if ms.files["a.md"].Deleted || ms.files["a.md"].Content != "remote-v2\n" {
+			t.Fatalf("remote edit at a.md was lost: %+v", ms.files["a.md"])
+		}
+		if ms.files["b.md"].Deleted || ms.files["b.md"].Content != "v1\n" {
+			t.Fatalf("moved b.md was not preserved: %+v", ms.files["b.md"])
+		}
+	})
+
+	t.Run("destination already exists remotely creates conflict and deletes old", func(t *testing.T) {
+		ms, srv := newMockServer()
+		defer srv.Close()
+
+		dir := t.TempDir()
+		stateDir := t.TempDir()
+		eng, err := NewEngine(client.New(srv.URL, "test-token"), dir, stateDir, "laptop")
+		if err != nil {
+			t.Fatal(err)
+		}
+		eng.Now = func() time.Time { return time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC) }
+
+		_ = os.WriteFile(filepath.Join(dir, "a.md"), []byte("local-moved\n"), 0o644)
+		if _, err := eng.SyncAll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		// Remote concurrently creates b.md with different content.
+		ms.mu.Lock()
+		ms.seq++
+		ms.files["b.md"] = client.FileRecord{
+			FileMeta: client.FileMeta{Path: "b.md", Hash: SHA256Hex([]byte("remote-b\n")), Size: 9, Seq: ms.seq},
+			Content:  "remote-b\n",
+		}
+		ms.mu.Unlock()
+
+		if err := os.Rename(filepath.Join(dir, "a.md"), filepath.Join(dir, "b.md")); err != nil {
+			t.Fatal(err)
+		}
+		sum, err := eng.PushPaths(context.Background(), []string{"a.md", "b.md"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sum.Conflicts) != 1 {
+			t.Fatalf("expected 1 conflict for destination collision, got %v", sum.Conflicts)
+		}
+		gotB, _ := os.ReadFile(filepath.Join(dir, "b.md"))
+		if string(gotB) != "remote-b\n" {
+			t.Fatalf("expected b.md to have remote-b, got %q", string(gotB))
+		}
+		gotConflict, _ := os.ReadFile(filepath.Join(dir, sum.Conflicts[0]))
+		if string(gotConflict) != "local-moved\n" {
+			t.Fatalf("expected conflict file to preserve local-moved, got %q", string(gotConflict))
+		}
+		ms.mu.Lock()
+		defer ms.mu.Unlock()
+		if !ms.files["a.md"].Deleted {
+			t.Fatalf("expected a.md to be deleted remotely after destination conflict reconciliation")
+		}
+	})
+
+	t.Run("source deleted remotely (404) still pushes destination", func(t *testing.T) {
+		ms, srv := newMockServer()
+		defer srv.Close()
+
+		dir := t.TempDir()
+		stateDir := t.TempDir()
+		eng, err := NewEngine(client.New(srv.URL, "test-token"), dir, stateDir, "laptop")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_ = os.WriteFile(filepath.Join(dir, "a.md"), []byte("keep-me\n"), 0o644)
+		if _, err := eng.SyncAll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		// Remote tombstones a.md before local PushPaths.
+		ms.mu.Lock()
+		ms.seq++
+		ms.files["a.md"] = client.FileRecord{FileMeta: client.FileMeta{Path: "a.md", Seq: ms.seq, Deleted: true}}
+		ms.mu.Unlock()
+
+		if err := os.Rename(filepath.Join(dir, "a.md"), filepath.Join(dir, "b.md")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng.PushPaths(context.Background(), []string{"a.md", "b.md"}); err != nil {
+			t.Fatal(err)
+		}
+
+		ms.mu.Lock()
+		defer ms.mu.Unlock()
+		if ms.files["b.md"].Deleted || ms.files["b.md"].Content != "keep-me\n" {
+			t.Fatalf("expected b.md pushed after 404 on move source, got %+v", ms.files["b.md"])
+		}
+	})
+}
+
+func TestMovePrefixCollisionsAndClankerIgnore(t *testing.T) {
+	ms, srv := newMockServer()
+	defer srv.Close()
+
+	dir := t.TempDir()
+	stateDir := t.TempDir()
+	eng, err := NewEngine(client.New(srv.URL, "test-token"), dir, stateDir, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_ = os.WriteFile(filepath.Join(dir, ".clankerignore"), []byte("ignored/\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "self"), []byte("self-prefix\n"), 0o644)
+	_ = os.MkdirAll(filepath.Join(dir, "dir"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "dir", "old.md"), []byte("to-delete\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "other"), []byte("becomes-dir\n"), 0o644)
+	_ = os.MkdirAll(filepath.Join(dir, "p"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "p", "child"), []byte("chained-out\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "r"), []byte("chained-in\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "into-ignore.md"), []byte("hide-me\n"), 0o644)
+	_ = os.MkdirAll(filepath.Join(dir, "ignored"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "ignored", "from-ignore.md"), []byte("reveal-me\n"), 0o644)
+	if _, err := eng.SyncAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Self-prefix move: self -> self/child.
+	_ = os.Remove(filepath.Join(dir, "self"))
+	_ = os.MkdirAll(filepath.Join(dir, "self"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "self", "child"), []byte("self-prefix\n"), 0o644)
+
+	// 2. Delete dir/old.md and move other -> dir (unpaired delete must run before move).
+	_ = os.Remove(filepath.Join(dir, "dir", "old.md"))
+	_ = os.Remove(filepath.Join(dir, "dir"))
+	_ = os.Rename(filepath.Join(dir, "other"), filepath.Join(dir, "dir"))
+
+	// 3. Chained prefix moves: p/child -> q and r -> p (deeper source runs first).
+	_ = os.Rename(filepath.Join(dir, "p", "child"), filepath.Join(dir, "q"))
+	_ = os.Remove(filepath.Join(dir, "p"))
+	_ = os.Rename(filepath.Join(dir, "r"), filepath.Join(dir, "p"))
+
+	// 4. Move tracked file into ignored dir + move ignored file out into tracked dir.
+	_ = os.Rename(filepath.Join(dir, "into-ignore.md"), filepath.Join(dir, "ignored", "into-ignore.md"))
+	_ = os.Rename(filepath.Join(dir, "ignored", "from-ignore.md"), filepath.Join(dir, "from-ignore.md"))
+
+	ms.mu.Lock()
+	ms.ops = nil
+	ms.moveHits = 0
+	ms.mu.Unlock()
+
+	if _, err := eng.SyncAll(context.Background()); err != nil {
+		t.Fatalf("SyncAll failed: %v", err)
+	}
+
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if ms.moveHits != 4 {
+		t.Fatalf("expected 4 moves (self->self/child, other->dir, p/child->q, r->p), got %d (ops=%v)", ms.moveHits, ms.ops)
+	}
+	if !ms.files["into-ignore.md"].Deleted {
+		t.Fatalf("expected into-ignore.md deleted remotely")
+	}
+	if _, leaked := ms.files["ignored/into-ignore.md"]; leaked {
+		t.Fatalf("ignored/into-ignore.md must not exist on server")
+	}
+	if ms.files["from-ignore.md"].Deleted || ms.files["from-ignore.md"].Content != "reveal-me\n" {
+		t.Fatalf("expected from-ignore.md created remotely, got %+v", ms.files["from-ignore.md"])
+	}
+}
+
+func TestMoveDeferredPathConflictAndMidBatchPullSafety(t *testing.T) {
+	t.Run("same-depth path_conflict defers and succeeds on retry", func(t *testing.T) {
+		ms, srv := newMockServer()
+		defer srv.Close()
+
+		dir := t.TempDir()
+		stateDir := t.TempDir()
+		eng, err := NewEngine(client.New(srv.URL, "test-token"), dir, stateDir, "laptop")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Seed two top-level files: b and z.
+		// Moving b -> z/sub and z -> x has both sources at depth 0, so lexicographical
+		// ordering tries b -> z/sub first (hits 409 path_conflict while z is live),
+		// defers it, executes z -> x, and retries b -> z/sub successfully.
+		_ = os.WriteFile(filepath.Join(dir, "b"), []byte("file-b\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(dir, "z"), []byte("file-z\n"), 0o644)
+		if _, err := eng.SyncAll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		_ = os.Rename(filepath.Join(dir, "z"), filepath.Join(dir, "x"))
+		_ = os.MkdirAll(filepath.Join(dir, "z"), 0o755)
+		_ = os.Rename(filepath.Join(dir, "b"), filepath.Join(dir, "z", "sub"))
+
+		ms.mu.Lock()
+		ms.ops = nil
+		ms.moveHits = 0
+		ms.mu.Unlock()
+
+		if _, err := eng.SyncAll(context.Background()); err != nil {
+			t.Fatalf("SyncAll failed: %v", err)
+		}
+
+		ms.mu.Lock()
+		defer ms.mu.Unlock()
+		// Expect 3 move attempts: b->z/sub (409), z->x (200), b->z/sub retry (200).
+		if ms.moveHits != 3 {
+			t.Fatalf("expected 3 move attempts (1 deferred + 2 succeeded), got %d (ops=%v)", ms.moveHits, ms.ops)
+		}
+		if ms.files["x"].Deleted || ms.files["x"].Content != "file-z\n" {
+			t.Fatalf("expected x to hold file-z, got %+v", ms.files["x"])
+		}
+		if ms.files["z/sub"].Deleted || ms.files["z/sub"].Content != "file-b\n" {
+			t.Fatalf("expected z/sub to hold file-b, got %+v", ms.files["z/sub"])
+		}
+	})
+
+	t.Run("mid-batch PullRemote updating planned move source does not tombstone remote edit", func(t *testing.T) {
+		ms, srv := newMockServer()
+		defer srv.Close()
+
+		dir := t.TempDir()
+		stateDir := t.TempDir()
+		eng, err := NewEngine(client.New(srv.URL, "test-token"), dir, stateDir, "laptop")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_ = os.WriteFile(filepath.Join(dir, "a.md"), []byte("a-v1\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(dir, "b.md"), []byte("b-v1\n"), 0o644)
+		if _, err := eng.SyncAll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		// Remote concurrently edits BOTH a.md and b.md (same length as v1 to catch stat-cache bugs).
+		ms.mu.Lock()
+		ms.seq++
+		ms.files["a.md"] = client.FileRecord{
+			FileMeta: client.FileMeta{Path: "a.md", Hash: SHA256Hex([]byte("a-v2\n")), Size: 5, Seq: ms.seq},
+			Content:  "a-v2\n",
+		}
+		ms.seq++
+		ms.files["b.md"] = client.FileRecord{
+			FileMeta: client.FileMeta{Path: "b.md", Hash: SHA256Hex([]byte("b-v2\n")), Size: 5, Seq: ms.seq},
+			Content:  "b-v2\n",
+		}
+		ms.mu.Unlock()
+
+		// Locally: move a.md -> a-moved.md AND b.md -> b-moved.md in the same PushPaths batch.
+		// Move 1 (a.md) hits 409 and runs PullRemote, which updates Manifest.Files["b.md"] to b-v2.
+		// Move 2 (b.md) MUST NOT re-read the new Seq and tombstone remote's b-v2!
+		_ = os.Rename(filepath.Join(dir, "a.md"), filepath.Join(dir, "a-moved.md"))
+		_ = os.Rename(filepath.Join(dir, "b.md"), filepath.Join(dir, "b-moved.md"))
+
+		if _, err := eng.PushPaths(context.Background(), []string{"a.md", "a-moved.md", "b.md", "b-moved.md"}); err != nil {
+			t.Fatal(err)
+		}
+
+		ms.mu.Lock()
+		defer ms.mu.Unlock()
+		if ms.files["a.md"].Deleted || ms.files["a.md"].Content != "a-v2\n" {
+			t.Fatalf("remote a-v2 was lost: %+v", ms.files["a.md"])
+		}
+		if ms.files["b.md"].Deleted || ms.files["b.md"].Content != "b-v2\n" {
+			t.Fatalf("remote b-v2 was tombstoned by stale planned move: %+v", ms.files["b.md"])
+		}
+		if ms.files["a-moved.md"].Deleted || ms.files["a-moved.md"].Content != "a-v1\n" {
+			t.Fatalf("local a-moved.md was lost: %+v", ms.files["a-moved.md"])
+		}
+		if ms.files["b-moved.md"].Deleted || ms.files["b-moved.md"].Content != "b-v1\n" {
+			t.Fatalf("local b-moved.md was lost: %+v", ms.files["b-moved.md"])
+		}
+	})
 }
