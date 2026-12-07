@@ -1,6 +1,6 @@
 # `clanker-drive`
 
-A self-contained, live-synced Markdown drive for AI agents: a **single Cloudflare SQLite Durable Object** acting as the always-on sync hub, paired with a **single static Go binary (`clanker-drive`)** that keeps a plain local folder (`~/clanker-drive`) synced in real time across all your machines—plus a **stateless CLI** over the exact same backend for ephemeral/remote boxes.
+A self-contained, live-synced Markdown drive for AI agents: a **single Cloudflare SQLite Durable Object** acting as the always-on sync hub, paired with a **single static Go binary (`clanker-drive`)** that keeps a plain local folder (`~/clanker-drive`) synced in real time across all your machines—plus a **stateless CLI** and a built-in **Streamable HTTP MCP server (`/mcp`)** over the exact same backend for ephemeral/remote boxes and agents without CLI access.
 
 Built with **hybrid storage**: small UTF-8 text and Markdown notes (`<= 256 KiB`) stay inline in the SQLite Durable Object for 1-RTT sync, `PATCH`, and FTS5 full-text search; arbitrary binary files (photos, screenshots, PDFs, archives) and large files (up to **95 MiB**) stream directly to content-addressed **Cloudflare R2** (`DRIVE_BUCKET`, optional—falls back gracefully to UTF-8 `<= 2 MiB` on Free-plan deployments without R2).
 
@@ -30,7 +30,8 @@ Ephemeral / CLI boxes:                Cloudflare Worker
 ├── version.json                 # Monotonic release version (commit this)
 ├── scripts/build-release.mjs    # Cross-compiles Go binaries into dist/bin/ + generates worker/src/bundle.ts
 ├── worker/src/
-│   ├── index.ts                 # Worker: auth, routing, /install, /install.ps1, /bin/* (ASSETS), /skill, /v1/ws, cron
+│   ├── index.ts                 # Worker: auth, routing, /mcp, /install, /install.ps1, /bin/* (ASSETS), /skill, /v1/ws, cron
+│   ├── mcp.ts                   # Stateless Streamable HTTP MCP (JSON-RPC 2.0) server & tool dispatch
 │   ├── drive-do.ts              # ClankerDriveDO: SQLite schema, CRUD, FTS5, WS Hibernation notify, retention
 │   ├── paths.ts                 # NFC normalization, cross-OS path safety, FTS5 query quoting
 │   ├── auth.ts                  # Constant-time bearer auth + tokenHash revocation check
@@ -161,12 +162,34 @@ Meta:
   clanker-drive version
 ```
 
+## MCP (Model Context Protocol)
+
+For agents without shell/CLI access (or clients that prefer MCP), the Worker exposes a stateless **Streamable HTTP MCP** endpoint at `POST /mcp` behind the same `Authorization: Bearer <token>` auth:
+
+```json
+{
+  "mcpServers": {
+    "clanker-drive": {
+      "url": "https://clanker-drive.<your-subdomain>.workers.dev/mcp",
+      "headers": {
+        "Authorization": "Bearer <token>"
+      }
+    }
+  }
+}
+```
+
+- **Read tools (`ro` & `rw` tokens):** `drive_list`, `drive_search`, `drive_read`, `drive_history`, `drive_health`
+- **Write tools (`rw` tokens only; omitted from `tools/list` for `ro` tokens):** `drive_write`, `drive_patch`, `drive_delete`, `drive_move`, `drive_restore`
+- `drive_read` returns `seq` alongside the file content so agents can pass `base_seq` to `drive_write` / `drive_patch` / `drive_delete` / `drive_move` for optimistic concurrency.
+
 ## API
 
 All routes require `Authorization: Bearer <token>`; authenticated responses carry `X-Clanker-Drive-Version: <int>`.
 
 | Route | Scope | Notes |
 |---|---|---|
+| `POST /mcp` | ro/rw | Stateless Streamable HTTP MCP (JSON-RPC 2.0) endpoint (`ro` exposes read tools only) |
 | `GET /install`, `/install.ps1`, `/skill`, `/bin/:target` | ro | Unix/Windows installers, `SKILL.md`, static Go binaries (`X-Clanker-Drive-SHA256`) |
 | `GET /v1/ws` | ro/rw | Notify-only WebSocket Hibernation channel |
 | `GET /v1/changes?since=&limit=&max_bytes=` | ro | Byte-paginated incremental change feed (includes tombstones) |

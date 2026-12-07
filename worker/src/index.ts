@@ -2,6 +2,7 @@ import type { Env } from "./env.d.ts";
 import { authenticate, parseTokens, type Principal } from "./auth.ts";
 import { ClankerDriveDO, type DoResult, type FileRecord, type UploadSession } from "./drive-do.ts";
 import { BINARY_SHA256, DRIVE_VERSION, SKILL_MD } from "./bundle.ts";
+import { handleMcpPayload, SUPPORTED_PROTOCOL_VERSIONS, type McpBackend } from "./mcp.ts";
 import {
   DEFAULT_BINARY_CONTENT_TYPE,
   DEFAULT_DIRECT_MAX_FILE_BYTES,
@@ -163,14 +164,14 @@ async function cancelBodyQuietly(request: Request): Promise<void> {
   }
 }
 
-async function handleSpillToR2(
+async function resolveSpillToR2(
   env: Env,
   stub: DurableObjectStub<ClankerDriveDO>,
   res: DoResult<FileRecord & { unchanged?: boolean }>,
   actor: string,
-): Promise<Response> {
+): Promise<DoResult<FileRecord & { unchanged?: boolean }>> {
   if (res.ok || res.code !== "spill_to_r2" || !env.DRIVE_BUCKET || !res.details) {
-    return fromDo(res);
+    return res;
   }
   const d = res.details as {
     path: string;
@@ -183,16 +184,19 @@ async function handleSpillToR2(
   };
   const blobKey = `blobs/${d.hash}`;
   const bytes = new TextEncoder().encode(d.content);
-  const pre = await stub.preflightBlobPut({
+  const pre = (await stub.preflightBlobPut({
     path: d.path,
     hash: d.hash,
     size: d.size,
     baseSeq: d.base_seq,
     force: d.force,
-  });
-  if (!pre.ok) return fromDo(pre);
+  })) as DoResult<
+    | { status: "unchanged"; file: FileRecord }
+    | { status: "upload"; path: string; blob_key: string; blob_referenced: boolean; lease_id?: string }
+  >;
+  if (!pre.ok) return pre;
   if (pre.data.status === "unchanged") {
-    return jsonResp({ ...pre.data.file, unchanged: true });
+    return { ok: true, data: { ...pre.data.file, unchanged: true } };
   }
   const leaseId = pre.data.lease_id;
   let commitCalled = false;
@@ -211,7 +215,7 @@ async function handleSpillToR2(
       });
     }
     commitCalled = true;
-    const committed = await stub.commitBlobFile({
+    return await stub.commitBlobFile({
       path: d.path,
       hash: d.hash,
       size: d.size,
@@ -223,12 +227,92 @@ async function handleSpillToR2(
       leaseId,
       actor,
     });
-    return fromDo(committed);
   } finally {
     if (leaseId && !commitCalled) {
       await stub.releaseBlobLease(blobKey, leaseId).catch(() => {});
     }
   }
+}
+
+async function handleSpillToR2(
+  env: Env,
+  stub: DurableObjectStub<ClankerDriveDO>,
+  res: DoResult<FileRecord & { unchanged?: boolean }>,
+  actor: string,
+): Promise<Response> {
+  return fromDo(await resolveSpillToR2(env, stub, res, actor));
+}
+
+async function performRestore(
+  env: Env,
+  stub: DurableObjectStub<ClankerDriveDO>,
+  path: string,
+  seq: number,
+  actor: string,
+): Promise<DoResult<FileRecord>> {
+  const hist = (await stub.history({ path, seq })) as DoResult<{ path: string; version?: FileRecord }>;
+  if (!hist.ok) return hist;
+  const ver = hist.data.version;
+  if (!ver) return { ok: false, status: 404, code: "not_found", message: `version seq=${seq} not found` };
+  if (ver.deleted) {
+    return {
+      ok: false,
+      status: 400,
+      code: "version_deleted",
+      message: `seq ${seq} is a delete tombstone; pick an earlier non-deleted seq`,
+    };
+  }
+  if (ver.storage === "r2") {
+    if (!env.DRIVE_BUCKET || !ver.blob_key) {
+      return {
+        ok: false,
+        status: 503,
+        code: "blob_storage_not_configured",
+        message: "R2 blob storage (DRIVE_BUCKET) is not configured",
+      };
+    }
+    const head = await headBlob(env, resolveR2S3Config(env), ver.blob_key);
+    if (!head.exists) {
+      return {
+        ok: false,
+        status: 410,
+        code: "blob_gone",
+        message: `historical blob '${ver.blob_key}' is no longer present in R2`,
+      };
+    }
+  }
+  return stub.restoreFile({ path, seq, actor });
+}
+
+function createMcpBackend(env: Env, stub: DurableObjectStub<ClankerDriveDO>): McpBackend {
+  return {
+    listFiles: (opts) => stub.listFiles(opts),
+    search: (opts) => stub.search(opts),
+    getFile: (opts) => stub.getFile(opts),
+    readR2Text: async (blobKey, maxBytes) => {
+      if (!env.DRIVE_BUCKET) return null;
+      const obj = await env.DRIVE_BUCKET.get(blobKey);
+      if (!obj) return null;
+      if (obj.size > maxBytes) {
+        await obj.body?.cancel().catch(() => {});
+        return null;
+      }
+      try {
+        const buf = await obj.arrayBuffer();
+        if (buf.byteLength > maxBytes) return null;
+        return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(buf);
+      } catch {
+        return null;
+      }
+    },
+    history: (opts) => stub.history(opts),
+    health: () => stub.health(),
+    putFile: async (opts) => resolveSpillToR2(env, stub, await stub.putFile(opts), opts.actor),
+    patchFile: async (opts) => resolveSpillToR2(env, stub, await stub.patchFile(opts), opts.actor),
+    deleteFile: (opts) => stub.deleteFile(opts),
+    moveFile: (opts) => stub.moveFile(opts),
+    restoreFile: (opts) => performRestore(env, stub, opts.path, opts.seq, opts.actor),
+  };
 }
 
 async function streamRawFileResponse(env: Env, rec: FileRecord): Promise<Response> {
@@ -292,16 +376,19 @@ function fromDo<T>(res: DoResult<T>, okStatus = 200): Response {
   return jsonResp(res.data, okStatus);
 }
 
-async function readJsonBody(request: Request, maxBytes: number): Promise<Record<string, unknown> | Response> {
+async function readRawJsonValue(
+  request: Request,
+  maxBytes: number,
+): Promise<{ ok: true; value: unknown } | { ok: false; status: number; code: string; message: string }> {
   const cl = request.headers.get("Content-Length");
   if (cl !== null) {
     const parsedLen = Number(cl);
     if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
-      return errResp(413, "payload_too_large", `request body exceeds ${maxBytes} bytes`);
+      return { ok: false, status: 413, code: "payload_too_large", message: `request body exceeds ${maxBytes} bytes` };
     }
   }
   if (!request.body) {
-    return errResp(400, "invalid_json", "empty request body");
+    return { ok: false, status: 400, code: "invalid_json", message: "empty request body" };
   }
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -314,13 +401,13 @@ async function readJsonBody(request: Request, maxBytes: number): Promise<Record<
         total += value.byteLength;
         if (total > maxBytes) {
           await reader.cancel();
-          return errResp(413, "payload_too_large", `request body exceeds ${maxBytes} bytes`);
+          return { ok: false, status: 413, code: "payload_too_large", message: `request body exceeds ${maxBytes} bytes` };
         }
         chunks.push(value);
       }
     }
   } catch {
-    return errResp(400, "invalid_json", "failed to read request body");
+    return { ok: false, status: 400, code: "invalid_json", message: "failed to read request body" };
   }
   const combined = new Uint8Array(total);
   let offset = 0;
@@ -330,14 +417,21 @@ async function readJsonBody(request: Request, maxBytes: number): Promise<Record<
   }
   try {
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(combined);
-    const body = JSON.parse(text);
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
-      return errResp(400, "invalid_json", "request body must be a JSON object");
-    }
-    return body as Record<string, unknown>;
+    return { ok: true, value: JSON.parse(text) };
   } catch {
-    return errResp(400, "invalid_json", "failed to parse JSON body");
+    return { ok: false, status: 400, code: "invalid_json", message: "failed to parse JSON body" };
   }
+}
+
+async function readJsonBody(request: Request, maxBytes: number): Promise<Record<string, unknown> | Response> {
+  const parsed = await readRawJsonValue(request, maxBytes);
+  if (!parsed.ok) {
+    return errResp(parsed.status, parsed.code, parsed.message);
+  }
+  if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+    return errResp(400, "invalid_json", "request body must be a JSON object");
+  }
+  return parsed.value as Record<string, unknown>;
 }
 
 function parseNonNegSafeInt(val: unknown): { ok: true; value?: number } | { ok: false } {
@@ -824,6 +918,68 @@ export default {
     }
 
     const stub = getStub(env);
+
+    // Stateless Streamable HTTP MCP endpoint (ro/rw; tools filtered & enforced by principal.scope)
+    if (pathname === "/mcp") {
+      const origin = request.headers.get("Origin");
+      if (origin !== null && origin !== url.origin) {
+        return errResp(403, "forbidden_origin", "cross-origin requests to /mcp are not allowed");
+      }
+      if (method !== "POST") {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "method_not_allowed",
+              message: "MCP endpoint supports POST (stateless Streamable HTTP JSON-RPC 2.0)",
+            },
+          }),
+          {
+            status: 405,
+            headers: baseHeaders({
+              "Content-Type": "application/json; charset=utf-8",
+              Allow: "POST",
+            }),
+          },
+        );
+      }
+      const protoHeader = request.headers.get("MCP-Protocol-Version")?.trim();
+      if (protoHeader && !(SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(protoHeader)) {
+        return jsonResp(
+          {
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: -32600,
+              message: `Unsupported MCP-Protocol-Version: ${protoHeader}`,
+            },
+          },
+          400,
+        );
+      }
+      const parsed = await readRawJsonValue(request, MAX_FILE_JSON_BYTES);
+      if (!parsed.ok) {
+        return jsonResp(
+          {
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: parsed.status === 413 ? -32600 : -32700,
+              message: parsed.message,
+            },
+          },
+          parsed.status,
+        );
+      }
+      const mcpRes = await handleMcpPayload(parsed.value, {
+        principal,
+        backend: createMcpBackend(env, stub),
+        serverVersion: DRIVE_VERSION,
+      });
+      if (mcpRes.status === 202 || mcpRes.body === null) {
+        return new Response(null, { status: 202, headers: baseHeaders() });
+      }
+      return jsonResp(mcpRes.body, mcpRes.status);
+    }
 
     // Notify-only WebSocket Hibernation channel (must use stub.fetch, not RPC)
     if (method === "GET" && pathname === "/v1/ws") {
@@ -1541,23 +1697,7 @@ export default {
         return errResp(400, "invalid_param", "seq must be a positive integer");
       }
       const path = body.path as string;
-      const hist = await stub.history({ path, seq: seq.value });
-      if (!hist.ok) return fromDo(hist);
-      const ver = hist.data.version;
-      if (!ver) return errResp(404, "not_found", `version seq=${seq.value} not found`);
-      if (ver.deleted) {
-        return errResp(400, "version_deleted", `seq ${seq.value} is a delete tombstone; pick an earlier non-deleted seq`);
-      }
-      if (ver.storage === "r2") {
-        if (!env.DRIVE_BUCKET || !ver.blob_key) {
-          return errResp(503, "blob_storage_not_configured", "R2 blob storage (DRIVE_BUCKET) is not configured");
-        }
-        const head = await headBlob(env, resolveR2S3Config(env), ver.blob_key);
-        if (!head.exists) {
-          return errResp(410, "blob_gone", `historical blob '${ver.blob_key}' is no longer present in R2`);
-        }
-      }
-      return fromDo(await stub.restoreFile({ path, seq: seq.value, actor: principal.label }));
+      return fromDo(await performRestore(env, stub, path, seq.value, principal.label));
     }
 
     if (method === "DELETE" && pathname === "/v1/file") {
