@@ -221,3 +221,46 @@ func TestCrossOriginTokenIsolationAndSymlinkOverlap(t *testing.T) {
 		t.Fatalf("expected ValidateMountDirs to reject symlink-nested mount directory")
 	}
 }
+
+func TestSkillDirs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("CLANKER_DRIVE_SKILL_DIR", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	agents := filepath.Join(home, ".agents", "skills", "clanker-drive")
+
+	// No ~/.claude: only the agents dir.
+	if got := SkillDirs(); len(got) != 1 || got[0] != agents {
+		t.Fatalf("SkillDirs without ~/.claude = %v", got)
+	}
+
+	// ~/.claude exists: also write the Claude Code skill dir.
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	claude := filepath.Join(home, ".claude", "skills", "clanker-drive")
+	if got := SkillDirs(); len(got) != 2 || got[0] != agents || got[1] != claude {
+		t.Fatalf("SkillDirs with ~/.claude = %v", got)
+	}
+
+	// CLAUDE_CONFIG_DIR replaces ~/.claude when set.
+	altClaude := filepath.Join(home, "alt-claude")
+	t.Setenv("CLAUDE_CONFIG_DIR", altClaude)
+	if got := SkillDirs(); len(got) != 1 {
+		t.Fatalf("SkillDirs with missing CLAUDE_CONFIG_DIR = %v", got)
+	}
+	if err := os.MkdirAll(altClaude, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := SkillDirs(); len(got) != 2 || got[1] != filepath.Join(altClaude, "skills", "clanker-drive") {
+		t.Fatalf("SkillDirs with CLAUDE_CONFIG_DIR = %v", got)
+	}
+
+	// Explicit override: only that dir.
+	override := filepath.Join(home, "custom-skill")
+	t.Setenv("CLANKER_DRIVE_SKILL_DIR", override)
+	if got := SkillDirs(); len(got) != 1 || got[0] != override {
+		t.Fatalf("SkillDirs with override = %v", got)
+	}
+}

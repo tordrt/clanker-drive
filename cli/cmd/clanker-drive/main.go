@@ -2189,7 +2189,7 @@ func cmdUpgrade(ctx context.Context, cfg config.Config, api *client.Client, args
 	}
 
 	// Update skill files alongside binary upgrade.
-	skillUpdated := updateSkillFiles(ctx, api, config.SkillDir())
+	skillUpdated := updateSkillFiles(ctx, api, config.SkillDirs())
 
 	restarted := false
 	if daemon.ServiceInstalled() {
@@ -2280,7 +2280,25 @@ func writeSkillFileAtomic(skillDir, rel string, data []byte) bool {
 	return false
 }
 
-func updateSkillFiles(ctx context.Context, api *client.Client, skillDir string) bool {
+// writeSkillFileToAll writes one skill file into every skill dir. The first
+// dir is required and decides the result; the rest are best-effort copies, and
+// one that fails is dropped from *skillDirs so later files skip it too.
+func writeSkillFileToAll(skillDirs *[]string, rel string, data []byte) bool {
+	dirs := *skillDirs
+	if len(dirs) == 0 || !writeSkillFileAtomic(dirs[0], rel, data) {
+		return false
+	}
+	kept := dirs[:1]
+	for _, dir := range dirs[1:] {
+		if writeSkillFileAtomic(dir, rel, data) {
+			kept = append(kept, dir)
+		}
+	}
+	*skillDirs = kept
+	return true
+}
+
+func updateSkillFiles(ctx context.Context, api *client.Client, skillDirs []string) bool {
 	sCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
@@ -2291,7 +2309,7 @@ func updateSkillFiles(ctx context.Context, api *client.Client, skillDir string) 
 		if dlErr != nil {
 			return false
 		}
-		return writeSkillFileAtomic(skillDir, "SKILL.md", skillBytes)
+		return writeSkillFileToAll(&skillDirs, "SKILL.md", skillBytes)
 	}
 
 	seen := make(map[string]bool, len(files))
@@ -2324,7 +2342,7 @@ func updateSkillFiles(ctx context.Context, api *client.Client, skillDir string) 
 		if totalBytes > maxTotalSkillBytes {
 			return false
 		}
-		if !writeSkillFileAtomic(skillDir, rel, data) {
+		if !writeSkillFileToAll(&skillDirs, rel, data) {
 			return false
 		}
 		updated++

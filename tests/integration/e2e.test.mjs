@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -195,7 +195,7 @@ test("full Worker + SQLite DO + Go CLI + 2-daemon live sync E2E", async (t) => {
 
   // Run the real /install script into a fresh HOME directory.
   const installHome = path.join(tmpRoot, "install-home");
-  fs.mkdirSync(installHome, { recursive: true });
+  fs.mkdirSync(path.join(installHome, ".claude"), { recursive: true });
   const installScript = await (
     await fetch(`${baseUrl}/install`, { headers: { Authorization: `Bearer ${RW_TOKEN}` } })
   ).text();
@@ -226,6 +226,37 @@ test("full Worker + SQLite DO + Go CLI + 2-daemon live sync E2E", async (t) => {
     fs.readFileSync(path.join(installedSkillDir, "HYGIENE.md"), "utf8"),
     fs.readFileSync(path.join(ROOT, "skill", "HYGIENE.md"), "utf8"),
   );
+  const claudeSkillDir = path.join(installHome, ".claude", "skills", "clanker-drive");
+  for (const f of ["SKILL.md", "CLI.md", "HYGIENE.md"]) {
+    assert.equal(
+      fs.readFileSync(path.join(claudeSkillDir, f), "utf8"),
+      fs.readFileSync(path.join(ROOT, "skill", f), "utf8"),
+      `installer should also write ${f} to ~/.claude/skills/clanker-drive`,
+    );
+  }
+  // Without ~/.claude the installer must not create one.
+  const noClaudeHome = path.join(tmpRoot, "install-home-no-claude");
+  fs.mkdirSync(noClaudeHome, { recursive: true });
+  execFileSync("sh", ["-c", installScript], {
+    env: { PATH: process.env.PATH, HOME: noClaudeHome, CLANKER_DRIVE_URL: baseUrl, CLANKER_DRIVE_TOKEN: RW_TOKEN },
+    encoding: "utf8",
+  });
+  assert.ok(fs.existsSync(path.join(noClaudeHome, ".agents", "skills", "clanker-drive", "SKILL.md")));
+  assert.ok(!fs.existsSync(path.join(noClaudeHome, ".claude")), "installer must not create ~/.claude");
+
+  // An unwritable Claude skills dir only warns; the install still completes.
+  const blockedHome = path.join(tmpRoot, "install-home-blocked-claude");
+  fs.mkdirSync(path.join(blockedHome, ".claude"), { recursive: true });
+  fs.writeFileSync(path.join(blockedHome, ".claude", "skills"), "not a dir");
+  const blockedRun = spawnSync("sh", ["-c", installScript], {
+    env: { PATH: process.env.PATH, HOME: blockedHome, CLANKER_DRIVE_URL: baseUrl, CLANKER_DRIVE_TOKEN: RW_TOKEN },
+    encoding: "utf8",
+  });
+  assert.equal(blockedRun.status, 0, blockedRun.stderr);
+  assert.match(blockedRun.stderr, /skipping the Claude Code skill copy/);
+  assert.ok(fs.existsSync(path.join(blockedHome, ".agents", "skills", "clanker-drive", "HYGIENE.md")));
+  assert.ok(fs.existsSync(path.join(blockedHome, ".config", "clanker-drive", "config.json")));
+
   const cfgDirStat = fs.statSync(path.join(installHome, ".config", "clanker-drive"));
   assert.equal(cfgDirStat.mode & 0o777, 0o700);
   const cfgStat = fs.statSync(path.join(installHome, ".config", "clanker-drive", "config.json"));

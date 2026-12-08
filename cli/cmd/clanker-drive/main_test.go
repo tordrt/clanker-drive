@@ -272,12 +272,36 @@ func TestUpdateSkillFiles(t *testing.T) {
 	defer srv.Close()
 
 	dir := t.TempDir()
+	claudeDir := filepath.Join(t.TempDir(), "claude", "skills", "clanker-drive")
 	api := client.New(srv.URL, "tok")
-	if !updateSkillFiles(context.Background(), api, dir) {
+	if !updateSkillFiles(context.Background(), api, []string{dir, claudeDir}) {
 		t.Fatal("expected updateSkillFiles=true")
 	}
-	if b, err := os.ReadFile(filepath.Join(dir, "CLI.md")); err != nil || string(b) != "# CLI\n" {
-		t.Fatalf("unexpected CLI.md: %q (%v)", string(b), err)
+	for _, d := range []string{dir, claudeDir} {
+		if b, err := os.ReadFile(filepath.Join(d, "CLI.md")); err != nil || string(b) != "# CLI\n" {
+			t.Fatalf("unexpected CLI.md in %s: %q (%v)", d, string(b), err)
+		}
+	}
+
+	// 1b. An unwritable extra dir is best-effort: the primary dir still gets
+	// every file and the result is true.
+	primary := t.TempDir()
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !updateSkillFiles(context.Background(), api, []string{primary, filepath.Join(blocker, "skills")}) {
+		t.Fatal("expected updateSkillFiles=true when only an extra dir fails")
+	}
+	for _, f := range []string{"SKILL.md", "CLI.md"} {
+		if _, err := os.Stat(filepath.Join(primary, f)); err != nil {
+			t.Fatalf("primary dir missing %s: %v", f, err)
+		}
+	}
+
+	// 1c. An unwritable primary dir fails.
+	if updateSkillFiles(context.Background(), api, []string{filepath.Join(blocker, "skills"), t.TempDir()}) {
+		t.Fatal("expected updateSkillFiles=false when the primary dir fails")
 	}
 
 	// 2. Partial failure (one file 404s) returns false.
@@ -292,7 +316,7 @@ func TestUpdateSkillFiles(t *testing.T) {
 		}
 	}))
 	defer partialSrv.Close()
-	if updateSkillFiles(context.Background(), client.New(partialSrv.URL, "tok"), t.TempDir()) {
+	if updateSkillFiles(context.Background(), client.New(partialSrv.URL, "tok"), []string{t.TempDir()}) {
 		t.Fatal("expected updateSkillFiles=false on partial failure")
 	}
 
@@ -306,7 +330,7 @@ func TestUpdateSkillFiles(t *testing.T) {
 	}))
 	defer legacySrv.Close()
 	legacyDir := t.TempDir()
-	if !updateSkillFiles(context.Background(), client.New(legacySrv.URL, "tok"), legacyDir) {
+	if !updateSkillFiles(context.Background(), client.New(legacySrv.URL, "tok"), []string{legacyDir}) {
 		t.Fatal("expected legacy fallback updateSkillFiles=true")
 	}
 	if b, err := os.ReadFile(filepath.Join(legacyDir, "SKILL.md")); err != nil || string(b) != "# Legacy Skill\n" {
@@ -322,7 +346,7 @@ func TestUpdateSkillFiles(t *testing.T) {
 		http.NotFound(w, r)
 	}))
 	defer badSrv.Close()
-	if updateSkillFiles(context.Background(), client.New(badSrv.URL, "tok"), t.TempDir()) {
+	if updateSkillFiles(context.Background(), client.New(badSrv.URL, "tok"), []string{t.TempDir()}) {
 		t.Fatal("expected updateSkillFiles=false for traversal entry")
 	}
 }

@@ -765,6 +765,11 @@ esac
 
 BIN_DIR="\${CLANKER_DRIVE_BIN_DIR:-\$HOME/.local/bin}"
 SKILL_DIR="\${CLANKER_DRIVE_SKILL_DIR:-\$HOME/.agents/skills/clanker-drive}"
+CLAUDE_HOME="\${CLAUDE_CONFIG_DIR:-\$HOME/.claude}"
+CLAUDE_SKILL_DIR=""
+if [ -z "\${CLANKER_DRIVE_SKILL_DIR:-}" ] && [ -d "$CLAUDE_HOME" ]; then
+  CLAUDE_SKILL_DIR="$CLAUDE_HOME/skills/clanker-drive"
+fi
 CFG_DIR="\${XDG_CONFIG_HOME:-\$HOME/.config}/clanker-drive"
 SYNC_DIR="\${CLANKER_DRIVE_DIR:-\$HOME/clanker-drive}"
 
@@ -791,7 +796,8 @@ TMP_BIN="$(mktemp "$BIN_DIR/.clanker-drive-install.XXXXXX")"
 TMP_HDR="$(mktemp)"
 TMP_CURL_CFG="$(mktemp)"
 TMP_SKILL=""
-trap 'rm -f "$TMP_BIN" "$TMP_HDR" "$TMP_CURL_CFG" "$TMP_SKILL"' EXIT
+CLAUDE_TMP=""
+trap 'rm -f "$TMP_BIN" "$TMP_HDR" "$TMP_CURL_CFG" "$TMP_SKILL" "$CLAUDE_TMP"' EXIT
 
 chmod 0600 "$TMP_CURL_CFG"
 ESCAPED_TOKEN="$(printf '%s' "$CLANKER_DRIVE_TOKEN" | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g')"
@@ -835,12 +841,29 @@ for SKILL_FILE in ${skillFileList}; do
   chmod 0644 "$TMP_SKILL"
   mv "$TMP_SKILL" "$SKILL_DEST"
   TMP_SKILL=""
+  # Best-effort copy for Claude Code, which only reads its own skills dir.
+  if [ -n "$CLAUDE_SKILL_DIR" ]; then
+    CLAUDE_DEST="$CLAUDE_SKILL_DIR/$SKILL_FILE"
+    if mkdir -p "$(dirname "$CLAUDE_DEST")" 2>/dev/null &&
+      CLAUDE_TMP="$(mktemp "$(dirname "$CLAUDE_DEST")/.skill-install.XXXXXX" 2>/dev/null)" &&
+      cp "$SKILL_DEST" "$CLAUDE_TMP" && chmod 0644 "$CLAUDE_TMP" && mv "$CLAUDE_TMP" "$CLAUDE_DEST"; then
+      CLAUDE_TMP=""
+    else
+      echo "warning: could not write $CLAUDE_DEST; skipping the Claude Code skill copy" >&2
+      rm -f "$CLAUDE_TMP"
+      CLAUDE_TMP=""
+      CLAUDE_SKILL_DIR=""
+    fi
+  fi
 done
 
 CLANKER_DRIVE_URL="$CLANKER_DRIVE_URL" CLANKER_DRIVE_TOKEN="$CLANKER_DRIVE_TOKEN" CLANKER_DRIVE_DIR="$SYNC_DIR" CLANKER_DRIVE_CONFIG="$CFG_DIR/config.json" "$BIN_DIR/clanker-drive" init >/dev/null
 
 echo "Installed clanker-drive ($TARGET) to $BIN_DIR/clanker-drive"
 echo "Installed skill files to $SKILL_DIR"
+if [ -n "$CLAUDE_SKILL_DIR" ]; then
+  echo "Installed skill files to $CLAUDE_SKILL_DIR"
+fi
 echo "Wrote config to $CFG_DIR/config.json (sync dir: $SYNC_DIR)"
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
@@ -871,6 +894,11 @@ if ($driveUrl -notmatch '^(https://|http://(127\\.0\\.0\\.1|localhost|\\[::1\\])
 
 $binDir = if ($env:CLANKER_DRIVE_BIN_DIR) { $env:CLANKER_DRIVE_BIN_DIR } else { Join-Path $env:LOCALAPPDATA "clanker-drive\\bin" }
 $skillDir = if ($env:CLANKER_DRIVE_SKILL_DIR) { $env:CLANKER_DRIVE_SKILL_DIR } else { Join-Path $env:USERPROFILE ".agents\\skills\\clanker-drive" }
+$claudeSkillDir = $null
+$claudeHome = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $env:USERPROFILE ".claude" }
+if (-not $env:CLANKER_DRIVE_SKILL_DIR -and (Test-Path -PathType Container $claudeHome)) {
+  $claudeSkillDir = Join-Path $claudeHome "skills\\clanker-drive"
+}
 $cfgDir = Join-Path $env:APPDATA "clanker-drive"
 $syncDir = if ($env:CLANKER_DRIVE_DIR) { $env:CLANKER_DRIVE_DIR } else { Join-Path $env:USERPROFILE "clanker-drive" }
 
@@ -917,6 +945,16 @@ try {
     New-Item -ItemType Directory -Force -Path $dstParent | Out-Null
     Invoke-WebRequest -Uri "$driveUrl/skill/$sf" -Headers $headers -MaximumRedirection 0 -OutFile $tmpSkill -UseBasicParsing
     Move-Item -Force $tmpSkill $dstSkill
+    if ($claudeSkillDir) {
+      try {
+        $dstClaude = Join-Path $claudeSkillDir ($sf -replace '/', '\\\\')
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dstClaude) | Out-Null
+        Copy-Item -Force $dstSkill $dstClaude
+      } catch {
+        Write-Warning "Could not write $dstClaude; skipping the Claude Code skill copy."
+        $claudeSkillDir = $null
+      }
+    }
   }
 
   $cfgObj = [ordered]@{
@@ -941,6 +979,7 @@ if (-not ($userPath -split ';' | Where-Object { $_ -eq $binDir })) {
 
 Write-Host "Installed clanker-drive ($target) to $dstBin"
 Write-Host "Installed skill files to $skillDir"
+if ($claudeSkillDir) { Write-Host "Installed skill files to $claudeSkillDir" }
 Write-Host "Wrote config to $(Join-Path $cfgDir 'config.json') (sync dir: $syncDir)"
 Write-Host "Next: run 'clanker-drive sync' or 'clanker-drive daemon install' to keep $syncDir live-synced."
 `;

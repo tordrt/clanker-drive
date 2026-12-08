@@ -582,6 +582,26 @@ func SkillDir() string {
 	return filepath.Join(homeDir(), ".agents", "skills", "clanker-drive")
 }
 
+// SkillDirs returns every directory the skill files should be written to.
+// The first entry is SkillDir() and is required; any others are best-effort
+// copies. Claude Code only reads its own skills dir ($CLAUDE_CONFIG_DIR or
+// ~/.claude), so that dir's skills/clanker-drive is added when it exists. An
+// explicit CLANKER_DRIVE_SKILL_DIR override returns only that directory.
+func SkillDirs() []string {
+	dirs := []string{SkillDir()}
+	if os.Getenv("CLANKER_DRIVE_SKILL_DIR") != "" {
+		return dirs
+	}
+	claudeHome := filepath.Join(homeDir(), ".claude")
+	if d := os.Getenv("CLAUDE_CONFIG_DIR"); d != "" {
+		claudeHome = ExpandHome(d)
+	}
+	if st, err := os.Stat(claudeHome); err == nil && st.IsDir() {
+		dirs = append(dirs, filepath.Join(claudeHome, "skills", "clanker-drive"))
+	}
+	return dirs
+}
+
 func SkillPath() string {
 	return filepath.Join(SkillDir(), "SKILL.md")
 }

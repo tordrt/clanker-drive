@@ -119,7 +119,7 @@ clanker-drive daemon install             # sets up per-user Scheduled Task (ONLO
 clanker-drive status
 ```
 
-The installer detects your OS/arch, downloads `/bin/<os>-<arch>` (verified via `X-Clanker-Drive-SHA256`), and installs `clanker-drive` (`~/.local/bin/clanker-drive` or `%LOCALAPPDATA%\clanker-drive\bin\clanker-drive.exe`), skill files (`~/.agents/skills/clanker-drive/{SKILL.md,CLI.md,HYGIENE.md}`), and `config.json` (`~/.config/clanker-drive/config.json` mode `0600` or `%APPDATA%\clanker-drive\config.json`). Overrides: `CLANKER_DRIVE_BIN_DIR`, `CLANKER_DRIVE_SKILL_DIR`, `CLANKER_DRIVE_DIR`, `XDG_CONFIG_HOME`.
+The installer detects your OS/arch, downloads `/bin/<os>-<arch>` (verified via `X-Clanker-Drive-SHA256`), and installs `clanker-drive` (`~/.local/bin/clanker-drive` or `%LOCALAPPDATA%\clanker-drive\bin\clanker-drive.exe`), skill files (`~/.agents/skills/clanker-drive/{SKILL.md,CLI.md,HYGIENE.md}`, plus a best-effort copy in `~/.claude/skills/clanker-drive/` (or `$CLAUDE_CONFIG_DIR/skills/clanker-drive/`) for Claude Code when that dir exists, unless `CLANKER_DRIVE_SKILL_DIR` is set; `clanker-drive upgrade` refreshes both), and `config.json` (`~/.config/clanker-drive/config.json` mode `0600` or `%APPDATA%\clanker-drive\config.json`). Overrides: `CLANKER_DRIVE_BIN_DIR`, `CLANKER_DRIVE_SKILL_DIR`, `CLANKER_DRIVE_DIR`, `XDG_CONFIG_HOME`.
 
 **Rolling out updates:** edit Go code or files in `skill/`, run `npm run deploy`, commit `version.json`. Existing clients see the higher `X-Clanker-Drive-Version` and print an upgrade hint; run `clanker-drive upgrade` to atomically swap the binary, update the skill files, and restart the background daemon.
 
