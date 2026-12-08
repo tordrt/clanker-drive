@@ -40,11 +40,11 @@ func writeUsage(w io.Writer) {
 	fmt.Fprint(w, `clanker-drive — live-synced drive for AI agents (text + arbitrary files)
 
 Sync & daemon:
-  clanker-drive login [--url URL] [--root-dir ~/clanker-drive] [--device NAME] [--drive SLUG]
+  clanker-drive login [--url URL] [--root-dir ~/clanker-drive] [--device NAME] [--drive SLUG] [--no-daemon]
   clanker-drive logout                               Revoke token and clear local credentials
   clanker-drive whoami [--drive SLUG]                Show authenticated user, drive, and token scope
   clanker-drive drives [ls|mount|unmount|pause|resume] List, mount, unmount, or pause drives
-  clanker-drive init [--url URL] [--token TOKEN] [--dir ~/clanker-drive] [--device NAME]
+  clanker-drive init [--url URL] [--token TOKEN] [--dir ~/clanker-drive] [--device NAME] [--no-daemon]
   clanker-drive sync [--drive SLUG]                  One-shot sync (all mounted drives, or one drive)
   clanker-drive daemon [--log-file FILE]             Run foreground live sync daemon
   clanker-drive daemon install|uninstall|status|logs Manage background daemon service
@@ -133,10 +133,11 @@ func wantsHelp(cmd string, args []string) bool {
 func commandHelp(cmd string) (string, bool) {
 	switch cmd {
 	case "login":
-		return `Usage: clanker-drive login [--url URL] [--root-dir ~/clanker-drive] [--device NAME] [--drive SLUG] [--no-browser] [--reset-state] [--json]
+		return `Usage: clanker-drive login [--url URL] [--root-dir ~/clanker-drive] [--device NAME] [--drive SLUG] [--no-browser] [--reset-state] [--no-daemon] [--json]
 
 Sign in to Clanker Drive Cloud (or a compatible OAuth Device Flow server) using
-an account-scoped device token and auto-mount your default drive.
+an account-scoped device token, auto-mount your default drive, and start the
+background sync service (launchd / systemd --user / Scheduled Task).
 
 Flags:
   --url URL        API base URL (default: https://api.clankerdrive.com)
@@ -146,6 +147,9 @@ Flags:
   --drive SLUG     Drive slug to bind (legacy single-drive servers)
   --no-browser     Do not automatically open the verification URL
   --reset-state    Clear existing local manifest state before switching drives
+  --no-daemon      Do not install the background sync service (installed by default
+                   in an interactive terminal; skipped with --json, without a TTY, or
+                   when CI is set — run 'clanker-drive daemon install' later)
   --json           Output JSON
 `, true
 	case "logout":
@@ -190,16 +194,18 @@ Flags:
   --json           Output JSON
 `, true
 	case "init":
-		return `Usage: clanker-drive init --url URL --token TOKEN [--dir ~/clanker-drive] [--device NAME] [--json]
+		return `Usage: clanker-drive init --url URL --token TOKEN [--dir ~/clanker-drive] [--device NAME] [--no-daemon] [--json]
 
-Write client configuration to ~/.config/clanker-drive/config.json (mode 0600) and seed
-default .clankerignore on brand-new empty drives.
+Write client configuration to ~/.config/clanker-drive/config.json (mode 0600), seed
+default .clankerignore on brand-new empty drives, and start the background sync
+service in an interactive terminal (same rules as login).
 
 Flags:
   --url URL        clanker-drive Worker URL (or CLANKER_DRIVE_URL)
   --token TOKEN    Bearer token (or CLANKER_DRIVE_TOKEN)
   --dir PATH       Local sync directory (default: ~/clanker-drive)
   --device NAME    Device label used in .conflict-* filenames (default: hostname)
+  --no-daemon      Do not install the background sync service
   --json           Output JSON
 `, true
 	case "sync":
@@ -839,17 +845,18 @@ func main() {
 }
 
 func cmdInit(cfg config.Config, args []string, globalJSON bool) {
-	flagArgs, _, subJSON := splitArgs(args, map[string]bool{"url": true, "token": true, "dir": true, "device": true}, nil, false)
+	flagArgs, _, subJSON := splitArgs(args, map[string]bool{"url": true, "token": true, "dir": true, "device": true}, map[string]bool{"no-daemon": true}, false)
 	jsonOut := globalJSON || subJSON
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
 	urlFlag := fs.String("url", cfg.URL, "clanker-drive Worker URL")
 	tokenFlag := fs.String("token", cfg.Token, "Bearer token (or set CLANKER_DRIVE_TOKEN)")
 	dirFlag := fs.String("dir", cfg.Dir, "Local sync directory")
 	deviceFlag := fs.String("device", cfg.Device, "Device name for conflict files")
+	noDaemon := fs.Bool("no-daemon", false, "Do not install the background sync service")
 	_ = fs.Parse(flagArgs)
 
 	if *urlFlag == "" || *tokenFlag == "" {
-		fmt.Fprintln(os.Stderr, "usage: clanker-drive init --url https://... --token <token> [--dir ~/clanker-drive] [--device name]")
+		fmt.Fprintln(os.Stderr, "usage: clanker-drive init --url https://... --token <token> [--dir ~/clanker-drive] [--device name] [--no-daemon]")
 		os.Exit(2)
 	}
 	if hasControlChars(*urlFlag) || hasControlChars(*tokenFlag) || hasControlChars(*dirFlag) {
@@ -874,6 +881,10 @@ func cmdInit(cfg config.Config, args []string, globalJSON bool) {
 	// their `.clankerignore` from the server on first sync to avoid conflicts.
 	seededIgnore := seedDefaultIgnoreIfFresh(next)
 
+	daemonCfg := next
+	daemonCfg.StateDir = cfg.StateDir
+	daemonRes := setupDaemon(daemonCfg, daemonSetupOptions{NoDaemon: *noDaemon, JSON: jsonOut, Target: next.Dir}, realDaemonOps)
+
 	if jsonOut {
 		printJSON(map[string]any{
 			"config_path":          config.ConfigPath(),
@@ -881,6 +892,7 @@ func cmdInit(cfg config.Config, args []string, globalJSON bool) {
 			"dir":                  next.Dir,
 			"device":               next.Device,
 			"seeded_clankerignore": seededIgnore,
+			"daemon":               daemonRes,
 		})
 	} else {
 		fmt.Printf("Saved config to %s\n  url:    %s\n  dir:    %s\n  device: %s\n",
@@ -888,6 +900,7 @@ func cmdInit(cfg config.Config, args []string, globalJSON bool) {
 		if seededIgnore {
 			fmt.Printf("  ignore: %s (seeded defaults)\n", filepath.Join(next.Dir, kbsync.IgnoreFileName))
 		}
+		printDaemonSetup(os.Stdout, daemonRes)
 	}
 }
 
@@ -1229,11 +1242,7 @@ func cmdStatusMulti(ctx context.Context, cfg config.Config, driveSelector string
 	}
 
 	fmt.Printf("clanker-drive v%s | root: %s | %d mounted drive(s)\n", version, cfg.EffectiveRootDir(), len(outMounts))
-	if running {
-		fmt.Printf("daemon: running (%s, pid %d)\n", st.State, st.PID)
-	} else {
-		fmt.Printf("daemon: stopped (service installed: %v)\n", daemon.ServiceInstalled())
-	}
+	fmt.Println(daemonStatusLine(running, st, daemon.ServiceInstalled(), len(cfg.EffectiveMounts()) > 0))
 	for _, ms := range outMounts {
 		scope := ms.Scope
 		if scope == "" {
@@ -1260,6 +1269,19 @@ func cmdStatusMulti(ctx context.Context, cfg config.Config, driveSelector string
 		for _, c := range ms.Conflicts {
 			fmt.Printf("    conflict: %s\n", stripControlChars(c))
 		}
+	}
+}
+
+// daemonStatusLine renders the "daemon:" line of 'clanker-drive status', pointing at
+// 'daemon install' when drives are mounted but nothing would ever sync them in the background.
+func daemonStatusLine(running bool, st daemon.Status, installed, hasMounts bool) string {
+	switch {
+	case running:
+		return fmt.Sprintf("daemon: running (%s, pid %d)", st.State, st.PID)
+	case !installed && hasMounts:
+		return fmt.Sprintf("daemon: not installed → run '%s'", daemonInstallCmd)
+	default:
+		return fmt.Sprintf("daemon: stopped (service installed: %v)", installed)
 	}
 }
 
@@ -1329,11 +1351,7 @@ func cmdStatusSingle(ctx context.Context, cfg config.Config, daemonStateDir stri
 		fmt.Printf("drive: paused (run 'clanker-drive drives resume %s' to resume syncing)\n",
 			stripControlChars(cfg.Drives[0].DisplayName()))
 	}
-	if running {
-		fmt.Printf("daemon: running (%s, pid %d)\n", st.State, st.PID)
-	} else {
-		fmt.Printf("daemon: stopped (service installed: %v)\n", daemon.ServiceInstalled())
-	}
+	fmt.Println(daemonStatusLine(running, st, daemon.ServiceInstalled(), len(cfg.EffectiveMounts()) > 0))
 	if unpushedRO > 0 {
 		fmt.Printf("read-only: %d local edit(s) not pushed to server\n", unpushedRO)
 	}

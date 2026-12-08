@@ -70,30 +70,83 @@ func ServiceInstalled() bool {
 	}
 }
 
+// InstallResult describes a service that Install registered and started.
+type InstallResult struct {
+	Manager string // "launchd", "systemd", or "Scheduled Task"
+	Path    string // plist/unit path, or the scheduled task name on Windows
+	LogFile string
+}
+
+// ManagerName returns the service manager used on this platform, or "" if unsupported.
+func ManagerName() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return "launchd"
+	case "linux":
+		return "systemd"
+	case "windows":
+		return "Scheduled Task"
+	default:
+		return ""
+	}
+}
+
+// InstallService installs and starts the background service, printing what it did.
 func InstallService(cfg config.Config) error {
-	exe, err := os.Executable()
+	res, err := Install(cfg)
 	if err != nil {
 		return err
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		fmt.Printf("Installed and started launchd agent (%s)\nLogs: %s\n", res.Path, res.LogFile)
+	case "linux":
+		fmt.Printf("Installed and started systemd user service (%s)\nLogs: %s\n", res.Path, res.LogFile)
+		fmt.Println("Tip: on headless Linux servers, run 'loginctl enable-linger $USER' so the daemon stays running after logout.")
+	case "windows":
+		fmt.Printf("Installed and started Windows scheduled task (%s)\nLogs: %s\n", res.Path, res.LogFile)
+	}
+	return nil
+}
+
+// Install registers and starts the background service without printing anything.
+// It checks that the service manager is reachable before writing any files, and
+// if starting a freshly installed service fails it removes the plist/unit/task
+// again, so a failed first install never leaves ServiceInstalled() reporting true.
+func Install(cfg config.Config) (InstallResult, error) {
+	var res InstallResult
+	// Roll back on failure only for a fresh install: never delete a service that
+	// already existed before this (re-)install attempt.
+	rollback := !ServiceInstalled()
+	exe, err := os.Executable()
+	if err != nil {
+		return res, err
 	}
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = resolved
 	}
 	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
-		return err
+		return res, err
 	}
 	logFile := LogPath(cfg.StateDir)
 	if err := validateServicePath("executable", exe); err != nil {
-		return err
+		return res, err
 	}
 	if err := validateServicePath("log", logFile); err != nil {
-		return err
+		return res, err
 	}
+	res.Manager = ManagerName()
+	res.LogFile = logFile
 
 	switch runtime.GOOS {
 	case "darwin":
+		if _, err := exec.LookPath("launchctl"); err != nil {
+			return res, fmt.Errorf("launchctl not found: %w", err)
+		}
 		plistPath := launchdPlistPath()
+		res.Path = plistPath
 		if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
-			return err
+			return res, err
 		}
 		// Pass --log-file so kb daemon owns and rotates daemon.log cleanly.
 		plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
@@ -123,7 +176,7 @@ func InstallService(cfg config.Config) error {
 `, launchdLabel, xmlEscape(exe), xmlEscape(logFile))
 
 		if err := os.WriteFile(plistPath, []byte(plist), 0o644); err != nil {
-			return err
+			return res, err
 		}
 		uid := strconv.Itoa(os.Getuid())
 		_ = exec.Command("launchctl", "bootout", "gui/"+uid+"/"+launchdLabel).Run()
@@ -131,16 +184,26 @@ func InstallService(cfg config.Config) error {
 			// Fallback to legacy load if gui domain unavailable (e.g. SSH session).
 			_ = exec.Command("launchctl", "unload", plistPath).Run()
 			if out2, err2 := exec.Command("launchctl", "load", "-w", plistPath).CombinedOutput(); err2 != nil {
-				return fmt.Errorf("launchctl failed: %s / %s", strings.TrimSpace(string(out)), strings.TrimSpace(string(out2)))
+				if rollback {
+					_ = os.Remove(plistPath)
+				}
+				return res, fmt.Errorf("launchctl failed: %s / %s", strings.TrimSpace(string(out)), strings.TrimSpace(string(out2)))
 			}
 		}
-		fmt.Printf("Installed and started launchd agent (%s)\nLogs: %s\n", plistPath, logFile)
-		return nil
+		return res, nil
 
 	case "linux":
+		if _, err := exec.LookPath("systemctl"); err != nil {
+			return res, fmt.Errorf("systemctl not found (systemd --user unavailable): %w", err)
+		}
+		// Fails fast without a user session bus (containers, some SSH/sudo sessions).
+		if out, err := exec.Command("systemctl", "--user", "show-environment").CombinedOutput(); err != nil {
+			return res, fmt.Errorf("systemd --user unavailable: %s (%w)", strings.TrimSpace(string(out)), err)
+		}
 		unitPath := systemdUnitPath()
+		res.Path = unitPath
 		if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
-			return err
+			return res, err
 		}
 		// Pass --log-file so clanker-drive daemon owns and rotates daemon.log cleanly.
 		unit := fmt.Sprintf(`[Unit]
@@ -158,21 +221,28 @@ WantedBy=default.target
 `, quoteSystemdArg(exe), quoteSystemdArg(logFile))
 
 		if err := os.WriteFile(unitPath, []byte(unit), 0o644); err != nil {
-			return err
+			return res, err
 		}
 		if out, err := exec.Command("systemctl", "--user", "daemon-reload").CombinedOutput(); err != nil {
-			return fmt.Errorf("systemctl daemon-reload: %s (%w)", strings.TrimSpace(string(out)), err)
+			if rollback {
+				_ = os.Remove(unitPath)
+			}
+			return res, fmt.Errorf("systemctl daemon-reload: %s (%w)", strings.TrimSpace(string(out)), err)
 		}
 		if out, err := exec.Command("systemctl", "--user", "enable", "--now", systemdUnit).CombinedOutput(); err != nil {
-			return fmt.Errorf("systemctl enable --now: %s (%w)", strings.TrimSpace(string(out)), err)
+			if rollback {
+				_ = exec.Command("systemctl", "--user", "disable", systemdUnit).Run()
+				_ = os.Remove(unitPath)
+				_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
+			}
+			return res, fmt.Errorf("systemctl enable --now: %s (%w)", strings.TrimSpace(string(out)), err)
 		}
-		fmt.Printf("Installed and started systemd user service (%s)\nLogs: %s\n", unitPath, logFile)
-		fmt.Println("Tip: on headless Linux servers, run 'loginctl enable-linger $USER' so the daemon stays running after logout.")
-		return nil
+		return res, nil
 
 	case "windows":
+		res.Path = windowsTaskName
 		if strings.Contains(logFile, `"`) {
-			return fmt.Errorf("log path must not contain double quotes on Windows: %q", logFile)
+			return res, fmt.Errorf("log path must not contain double quotes on Windows: %q", logFile)
 		}
 		userID := ""
 		if u, uErr := user.Current(); uErr == nil {
@@ -186,7 +256,7 @@ WantedBy=default.target
 			userID = os.Getenv("USERNAME")
 		}
 		if err := validateServicePath("user", userID); err != nil {
-			return fmt.Errorf("resolve current Windows user: %w", err)
+			return res, fmt.Errorf("resolve current Windows user: %w", err)
 		}
 		// Register via Task Scheduler XML so Windows does not kill the daemon after 72h
 		// or on battery power, runs with LeastPrivilege for the current user without
@@ -228,28 +298,30 @@ WantedBy=default.target
 
 		tmpXML, err := os.CreateTemp(cfg.StateDir, ".task-*.xml")
 		if err != nil {
-			return err
+			return res, err
 		}
 		xmlPath := tmpXML.Name()
 		defer os.Remove(xmlPath)
 		if _, err := tmpXML.WriteString(taskXML); err != nil {
 			_ = tmpXML.Close()
-			return err
+			return res, err
 		}
 		if err := tmpXML.Close(); err != nil {
-			return err
+			return res, err
 		}
 		if out, err := exec.Command("schtasks", "/Create", "/F", "/TN", windowsTaskName, "/XML", xmlPath).CombinedOutput(); err != nil {
-			return fmt.Errorf("schtasks /Create failed: %s (%w)", strings.TrimSpace(string(out)), err)
+			return res, fmt.Errorf("schtasks /Create failed: %s (%w)", strings.TrimSpace(string(out)), err)
 		}
 		if out, err := exec.Command("schtasks", "/Run", "/TN", windowsTaskName).CombinedOutput(); err != nil {
-			return fmt.Errorf("schtasks /Run failed: %s (%w)", strings.TrimSpace(string(out)), err)
+			if rollback {
+				_ = exec.Command("schtasks", "/Delete", "/F", "/TN", windowsTaskName).Run()
+			}
+			return res, fmt.Errorf("schtasks /Run failed: %s (%w)", strings.TrimSpace(string(out)), err)
 		}
-		fmt.Printf("Installed and started Windows scheduled task (%s)\nLogs: %s\n", windowsTaskName, logFile)
-		return nil
+		return res, nil
 
 	default:
-		return fmt.Errorf("daemon install is supported on macOS, Linux, and Windows (got %s)", runtime.GOOS)
+		return res, fmt.Errorf("daemon install is supported on macOS, Linux, and Windows (got %s)", runtime.GOOS)
 	}
 }
 

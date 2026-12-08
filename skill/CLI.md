@@ -19,6 +19,7 @@ clanker-drive history <path> [--seq N] [-o FILE]    # list versions or inspect s
 clanker-drive restore <path> --seq N                # restore version or undelete
 clanker-drive conflicts [ls|diff|resolve]           # list, diff, and resolve .conflict-* files
 clanker-drive status                                # sync/daemon state, conflicts, server health
+clanker-drive daemon install                        # background live sync (launchd/systemd/Scheduled Task)
 ```
 
 ## Key Pointers
@@ -28,4 +29,5 @@ clanker-drive status                                # sync/daemon state, conflic
 - **Binary files:** Use `read -o <file>` to download and `write --file <file>` to upload.
 - **Safe edits:** `patch` requires `--old` to match uniquely; `write`/`patch` accept `--base-seq N` for optimistic locking.
 - **Multi-drive & read-only:** Pass `--drive <slug|id>` (e.g. `--drive shared/team`) or run inside a mounted drive's folder to auto-select it. Read-only (`ro`) mounts pull cleanly and reject CLI write commands.
+- **Setup:** `clanker-drive login` installs the background sync service only in an interactive terminal; from an agent (no TTY / `--json`) it prints `clanker-drive daemon install` and reports `daemon.action`/`daemon.hint` in JSON instead. `--no-daemon` opts out.
 - **Auth & config:** Uses `~/.config/clanker-drive/config.json`, overridden by `CLANKER_DRIVE_URL` and `CLANKER_DRIVE_TOKEN`.

@@ -869,7 +869,7 @@ case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *) echo "Note: add $BIN_DIR to your PATH" ;;
 esac
-echo "Next: run 'clanker-drive sync' or 'clanker-drive daemon install' to keep $SYNC_DIR live-synced."
+echo "Next: run 'clanker-drive daemon install' to keep $SYNC_DIR live-synced in the background (or 'clanker-drive sync' for a one-shot sync)."
 `;
 }
 
@@ -981,7 +981,7 @@ Write-Host "Installed clanker-drive ($target) to $dstBin"
 Write-Host "Installed skill files to $skillDir"
 if ($claudeSkillDir) { Write-Host "Installed skill files to $claudeSkillDir" }
 Write-Host "Wrote config to $(Join-Path $cfgDir 'config.json') (sync dir: $syncDir)"
-Write-Host "Next: run 'clanker-drive sync' or 'clanker-drive daemon install' to keep $syncDir live-synced."
+Write-Host "Next: run 'clanker-drive daemon install' to keep $syncDir live-synced in the background (or 'clanker-drive sync' for a one-shot sync)."
 `;
 }
 

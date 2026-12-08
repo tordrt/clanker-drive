@@ -101,7 +101,7 @@ func cmdLogin(ctx context.Context, cfg config.Config, args []string, globalJSON 
 	flagArgs, _, subJSON := splitArgs(
 		args,
 		map[string]bool{"url": true, "dir": true, "root-dir": true, "device": true, "drive": true},
-		map[string]bool{"no-browser": true, "reset-state": true},
+		map[string]bool{"no-browser": true, "reset-state": true, "no-daemon": true},
 		false,
 	)
 	jsonOut := globalJSON || subJSON
@@ -113,6 +113,7 @@ func cmdLogin(ctx context.Context, cfg config.Config, args []string, globalJSON 
 	driveFlag := fs.String("drive", "", "Optional target drive slug")
 	noBrowser := fs.Bool("no-browser", false, "Do not attempt to open a browser automatically")
 	resetState := fs.Bool("reset-state", false, "Allow switching to a different drive by clearing local sync manifest")
+	noDaemon := fs.Bool("no-daemon", false, "Do not install the background sync service")
 	_ = fs.Parse(flagArgs)
 
 	baseURL := strings.TrimRight(strings.TrimSpace(*urlFlag), "/")
@@ -367,7 +368,11 @@ func cmdLogin(ctx context.Context, cfg config.Config, args []string, globalJSON 
 		if mountedDrive != nil && !mountedDrive.IsReadOnly() {
 			seededIgnore = seedDefaultIgnoreForMount(mountedDrive.URL, next.EffectiveToken(*mountedDrive), mountedDrive.Dir)
 		}
-		_ = daemon.ReloadIfRunning(next.StateDir)
+		daemonTarget := rootDir
+		if mountedDrive != nil && len(next.Drives) == 1 {
+			daemonTarget = mountedDrive.Dir
+		}
+		daemonRes := setupDaemon(next, daemonSetupOptions{NoDaemon: *noDaemon, JSON: jsonOut, Target: daemonTarget}, realDaemonOps)
 
 		if jsonOut {
 			out := map[string]any{
@@ -380,6 +385,7 @@ func cmdLogin(ctx context.Context, cfg config.Config, args []string, globalJSON 
 				"device_id":            tokenResp.DeviceID,
 				"user_email":           tokenResp.UserEmail,
 				"seeded_clankerignore": seededIgnore,
+				"daemon":               daemonRes,
 			}
 			if mountedDrive != nil {
 				out["drive"] = mountedDrive.Redacted()
@@ -403,6 +409,7 @@ func cmdLogin(ctx context.Context, cfg config.Config, args []string, globalJSON 
 			)
 		}
 		fmt.Println("  Tip: run 'clanker-drive drives ls' to see owned & shared drives, and 'clanker-drive drives mount <slug>' to sync more.")
+		printDaemonSetup(os.Stdout, daemonRes)
 		return
 	}
 
@@ -443,9 +450,7 @@ func cmdLogin(ctx context.Context, cfg config.Config, args []string, globalJSON 
 	}
 	seededIgnore := seedDefaultIgnoreIfFresh(next)
 
-	if daemon.ServiceInstalled() {
-		_ = daemon.RestartIfInstalled(next.StateDir)
-	}
+	daemonRes := setupDaemon(next, daemonSetupOptions{NoDaemon: *noDaemon, JSON: jsonOut, Target: next.Dir}, restartDaemonOps)
 
 	if jsonOut {
 		printJSON(map[string]any{
@@ -460,6 +465,7 @@ func cmdLogin(ctx context.Context, cfg config.Config, args []string, globalJSON 
 			"device_id":            tokenResp.DeviceID,
 			"user_email":           tokenResp.UserEmail,
 			"seeded_clankerignore": seededIgnore,
+			"daemon":               daemonRes,
 		})
 		return
 	}
@@ -472,6 +478,7 @@ func cmdLogin(ctx context.Context, cfg config.Config, args []string, globalJSON 
 	if seededIgnore {
 		fmt.Printf("  ignore: %s (seeded defaults)\n", filepath.Join(next.Dir, kbsync.IgnoreFileName))
 	}
+	printDaemonSetup(os.Stdout, daemonRes)
 }
 
 func cmdLogout(ctx context.Context, cfg config.Config, args []string, globalJSON bool) {

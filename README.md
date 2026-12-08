@@ -121,6 +121,8 @@ clanker-drive status
 
 The installer detects your OS/arch, downloads `/bin/<os>-<arch>` (verified via `X-Clanker-Drive-SHA256`), and installs `clanker-drive` (`~/.local/bin/clanker-drive` or `%LOCALAPPDATA%\clanker-drive\bin\clanker-drive.exe`), skill files (`~/.agents/skills/clanker-drive/{SKILL.md,CLI.md,HYGIENE.md}`, plus a best-effort copy in `~/.claude/skills/clanker-drive/` (or `$CLAUDE_CONFIG_DIR/skills/clanker-drive/`) for Claude Code when that dir exists, unless `CLANKER_DRIVE_SKILL_DIR` is set; `clanker-drive upgrade` refreshes both), and `config.json` (`~/.config/clanker-drive/config.json` mode `0600` or `%APPDATA%\clanker-drive\config.json`). Overrides: `CLANKER_DRIVE_BIN_DIR`, `CLANKER_DRIVE_SKILL_DIR`, `CLANKER_DRIVE_DIR`, `XDG_CONFIG_HOME`.
 
+**Background sync:** in an interactive terminal, `clanker-drive login` and `clanker-drive init` install and start the background service (launchd on macOS, systemd `--user` on Linux, a per-user Scheduled Task on Windows) and confirm it in one line. Pass `--no-daemon` to opt out. With `--json`, without a TTY, or when `CI` is set they only print `clanker-drive daemon install` (and report `"daemon": {"action": ..., "hint": ...}` in JSON). If no service manager is available, login still succeeds and suggests `clanker-drive daemon` (foreground). An already-installed service is restarted with the new config. The daemon is optional: every file command talks to the server directly, and `clanker-drive status` shows `daemon: not installed → run 'clanker-drive daemon install'` when drives are mounted but nothing syncs them in the background.
+
 **Rolling out updates:** edit Go code or files in `skill/`, run `npm run deploy`, commit `version.json`. Existing clients see the higher `X-Clanker-Drive-Version` and print an upgrade hint; run `clanker-drive upgrade` to atomically swap the binary, update the skill files, and restart the background daemon.
 
 **Rotating tokens:** `wrangler secret put CLANKER_DRIVE_TOKENS` takes effect immediately—including closing any hibernated WebSockets authenticated with a revoked token.
@@ -141,8 +143,8 @@ Add `--json` to any command, and `--drive <slug|id>` when targeting a specific m
 
 ```text
 Auth, drives & daemon:
-  clanker-drive init [--url URL] [--token TOKEN] [--dir ~/clanker-drive] [--device NAME]
-  clanker-drive login [--url URL] [--root-dir ~/clanker-drive] [--device NAME]
+  clanker-drive init [--url URL] [--token TOKEN] [--dir ~/clanker-drive] [--device NAME] [--no-daemon]
+  clanker-drive login [--url URL] [--root-dir ~/clanker-drive] [--device NAME] [--no-daemon]
   clanker-drive logout | whoami
   clanker-drive drives [ls]                          List available & mounted drives
   clanker-drive drives mount <slug|id> [--dir PATH] [--ro] [--no-sync]
