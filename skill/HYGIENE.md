@@ -5,7 +5,7 @@ Practical guidelines for keeping the shared knowledge base and file drive clean,
 ## Before Writing
 
 - **Look around first:** List or search what's already there (especially any top-level `README.md` or `INDEX.md` if one exists) so you naturally match whatever conventions the user already uses.
-- **Update over duplicate:** Prefer refining or appending to an existing note rather than creating a second note covering the same topic. On longer files, prefer targeted edits (or `clanker-drive patch`) over rewriting from scratch so older context isn't accidentally dropped.
+- **Update living notes in place:** Prefer refining an existing note rather than creating a duplicate on the same topic, using targeted edits (or `clanker-drive patch`) on longer files so older context isn't accidentally dropped. Avoid turning a living markdown note into an unbounded append-only log — for recurring runs, split hot state from history (see below).
 
 ## Notes, Data & Files
 
@@ -16,9 +16,19 @@ Practical guidelines for keeping the shared knowledge base and file drive clean,
 
 ## Structure & Naming
 
-- **Let structure emerge organically:** Avoid over-engineering deep folder hierarchies up front. If an area grows large, a brief index note, restructuring, or a couple of clear subfolders helps future sessions find things without hunting.
+- **Let structure emerge organically:** For ad-hoc notes, avoid over-engineering deep folder hierarchies up front. If an area grows large, a brief index note, restructuring, or a couple of clear subfolders helps future sessions find things without hunting.
 - **Keep names clear and cross-OS safe:** Use descriptive, self-explanatory filenames. Paths are case-insensitive unique across macOS, Linux, and Windows, and characters disallowed on Windows (`:`, `?`, `*`, `|`, etc.) are rejected by sync.
 - **Use `.clankerignore` for exclusions:** A `.gitignore`-style `.clankerignore` at the root controls what sync ignores.
+
+## Recurring Agents & Multi-Agent Workflows
+
+Scheduled or daily agents can quickly bloat context windows or collide on shared files if everything lands in one growing note. For recurring state, separate files into three tiers:
+
+- **Bounded hot state** (read every run, updated in place): active experiments/tasks, living snapshots, and a small prioritized backlog. Rotate finished items out so these files stay small.
+- **Append-only machine-readable logs** (`TSV`/`CSV`): time-series metrics or deduped seen-sets. Give each log a single writer (one per agent or device, e.g., `metrics-<agent>.tsv`), since concurrent appends to one file produce `.conflict-*` copies rather than a merged log. Query with `tail` or `grep` (on stateless machines, pipe `clanker-drive read <path>` through them) — never load the whole file into context.
+- **Cold history** (write-only during normal runs): one short note per run sharded by month (e.g., `runs/YYYY-MM/YYYY-MM-DD.md`), plus yearly rollups under `archive/`. Read only when investigating past changes.
+
+When multiple products or concurrent agents share a domain (e.g., SEO, research, ops), group per-product state under `<product>/<area>/` and pair it with a shared folder (`<area>-shared/`). Use per-agent or per-product files (e.g., `findings-<product>.md`) alongside a curated `playbook.md` so concurrent runs don't edit the same file and create sync conflicts.
 
 ## Conflicts & Recovery
 
