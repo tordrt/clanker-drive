@@ -172,11 +172,14 @@ test("Streamable HTTP /mcp endpoint E2E (auth, scopes, CRUD, search, history, re
     assert.equal(notif.status, 202);
     assert.equal(notif.json, null);
 
-    // 3. Scope filtering: ro sees 5 read tools and cannot call drive_write
+    // 3. Scope filtering: ro sees the 2 read tools and cannot call drive_write
     const roList = await mcpPost(baseUrl, RO_TOKEN, { jsonrpc: "2.0", id: 2, method: "tools/list" });
-    assert.equal(roList.json.result.tools.length, 5);
+    assert.deepEqual(
+      roList.json.result.tools.map((t) => t.name),
+      ["drive_sh", "drive_read"],
+    );
     const rwList = await mcpPost(baseUrl, RW_TOKEN, { jsonrpc: "2.0", id: 3, method: "tools/list" });
-    assert.equal(rwList.json.result.tools.length, 10);
+    assert.equal(rwList.json.result.tools.length, 7);
 
     const roWrite = await mcpPost(baseUrl, RO_TOKEN, {
       jsonrpc: "2.0",
@@ -187,148 +190,135 @@ test("Streamable HTTP /mcp endpoint E2E (auth, scopes, CRUD, search, history, re
     assert.equal(roWrite.json.result.isError, true);
     assert.match(roWrite.json.result.content[0].text, /forbidden/i);
 
-    // 4. Write, list, read, search, patch (including conflict check)
-    const write1 = await mcpPost(baseUrl, RW_TOKEN, {
-      jsonrpc: "2.0",
-      id: 5,
-      method: "tools/call",
-      params: {
-        name: "drive_write",
-        arguments: { path: "notes/mcp-test.md", content: "# MCP Note\nInitial keyword: starlight\n" },
-      },
+    let nextId = 100;
+    const call = async (token, name, args) => {
+      const res = await mcpPost(baseUrl, token, {
+        jsonrpc: "2.0",
+        id: nextId++,
+        method: "tools/call",
+        params: { name, arguments: args },
+      });
+      assert.equal(res.status, 200);
+      return res.json.result;
+    };
+    const sh = async (command, token = RO_TOKEN) => {
+      const r = await call(token, "drive_sh", { command });
+      assert.equal(r.isError, undefined, r.content[0].text);
+      return r.content[0].text;
+    };
+
+    // 4. Write, explore with drive_sh, edit (multi-edit, conflict, all-or-nothing), read
+    const write1 = await call(RW_TOKEN, "drive_write", {
+      path: "notes/mcp-test.md",
+      content: "# MCP Note\nInitial keyword: starlight\nstatus: draft\n",
     });
-    assert.equal(write1.json.result.isError, undefined);
-    const written = JSON.parse(write1.json.result.content[0].text);
+    assert.equal(write1.isError, undefined);
+    const written = JSON.parse(write1.content[0].text);
     assert.equal(written.path, "notes/mcp-test.md");
     assert.equal(written.seq, 1);
+    await call(RW_TOKEN, "drive_write", { path: "projects/alpha/plan.md", content: "- [ ] ship drive_sh\n- [x] design\n" });
 
-    const listed = await mcpPost(baseUrl, RO_TOKEN, {
-      jsonrpc: "2.0",
-      id: 6,
-      method: "tools/call",
-      params: { name: "drive_list", arguments: { prefix: "notes/" } },
+    assert.equal(await sh("ls"), "notes/\nprojects/");
+    assert.equal(await sh("ls notes"), "mcp-test.md");
+    assert.equal(await sh("grep -rn starlight"), "notes/mcp-test.md:2:Initial keyword: starlight");
+    assert.equal(await sh("grep -rl '\\[ \\]' . | xargs wc -l"), "2 ./projects/alpha/plan.md");
+    assert.equal(await sh("find . -name '*.md' | sort"), "./notes/mcp-test.md\n./projects/alpha/plan.md");
+    assert.match(await sh("search starlight"), /^notes\/mcp-test\.md \(seq 1\): .*starlight/);
+    assert.match(await sh("stat notes/mcp-test.md"), /\nseq: 1\n/);
+    assert.match(await sh("tree"), /\n\n3 directories, 2 files$/);
+    assert.match(await sh("rm notes/mcp-test.md"), /read-only[\s\S]*\[exit code 126\]/);
+    assert.match(await sh("echo x > notes/new.md"), /read-only/);
+
+    const edited = await call(RW_TOKEN, "drive_edit", {
+      path: "notes/mcp-test.md",
+      base_seq: 1,
+      edits: [
+        { old_str: "starlight", new_str: "moonlight" },
+        { old_str: "status: draft", new_str: "status: final" },
+      ],
     });
-    const listData = JSON.parse(listed.json.result.content[0].text);
-    assert.equal(listData.count, 1);
-    assert.equal(listData.files[0].path, "notes/mcp-test.md");
+    assert.equal(edited.isError, undefined, edited.content[0].text);
+    assert.equal(JSON.parse(edited.content[0].text).seq, 3); // seq is drive-global; plan.md took 2
 
-    const searched = await mcpPost(baseUrl, RO_TOKEN, {
-      jsonrpc: "2.0",
-      id: 7,
-      method: "tools/call",
-      params: { name: "drive_search", arguments: { query: "starlight" } },
+    const staleEdit = await call(RW_TOKEN, "drive_edit", {
+      path: "notes/mcp-test.md",
+      base_seq: 1,
+      edits: [{ old_str: "moonlight", new_str: "sunlight" }],
     });
-    const searchData = JSON.parse(searched.json.result.content[0].text);
-    assert.equal(searchData.hits.length, 1);
-    assert.equal(searchData.hits[0].path, "notes/mcp-test.md");
+    assert.equal(staleEdit.isError, true);
+    assert.match(staleEdit.content[0].text, /conflict/i);
 
-    const patched = await mcpPost(baseUrl, RW_TOKEN, {
-      jsonrpc: "2.0",
-      id: 8,
-      method: "tools/call",
-      params: {
-        name: "drive_patch",
-        arguments: { path: "notes/mcp-test.md", old_str: "starlight", new_str: "moonlight", base_seq: 1 },
-      },
+    const partialEdit = await call(RW_TOKEN, "drive_edit", {
+      path: "notes/mcp-test.md",
+      edits: [
+        { old_str: "moonlight", new_str: "sunlight" },
+        { old_str: "not in the file", new_str: "x" },
+      ],
     });
-    assert.equal(patched.json.result.isError, undefined);
-    const patchedMeta = JSON.parse(patched.json.result.content[0].text);
-    assert.equal(patchedMeta.seq, 2);
+    assert.equal(partialEdit.isError, true);
+    assert.match(partialEdit.content[0].text, /no_match.*edit 2 of 2; no edits were applied/);
 
-    const stalePatch = await mcpPost(baseUrl, RW_TOKEN, {
-      jsonrpc: "2.0",
-      id: 9,
-      method: "tools/call",
-      params: {
-        name: "drive_patch",
-        arguments: { path: "notes/mcp-test.md", old_str: "moonlight", new_str: "sunlight", base_seq: 1 },
-      },
+    // replace_all edits that would grow the file past the size limit are refused before the text is built.
+    const doubling = Array.from({ length: 40 }, () => ({ old_str: "o", new_str: "oo", replace_all: true }));
+    const blowup = await call(RW_TOKEN, "drive_edit", { path: "notes/mcp-test.md", edits: doubling });
+    assert.equal(blowup.isError, true);
+    assert.match(blowup.content[0].text, /file_too_large.*would make the file exceed .* no edits were applied/);
+
+    const readAfterEdit = await call(RO_TOKEN, "drive_read", { path: "notes/mcp-test.md" });
+    assert.match(readAfterEdit.content[0].text, /Seq: 3 /);
+    assert.match(readAfterEdit.content[0].text, /Lines: 1-3 of 3\n\n {5}1\t# MCP Note\n {5}2\tInitial keyword: moonlight\n {5}3\tstatus: final$/);
+    const window = await call(RO_TOKEN, "drive_read", { path: "notes/mcp-test.md", offset: 2, limit: 1 });
+    assert.match(window.content[0].text, /Lines: 2-2 of 3\n\n {5}2\tInitial keyword: moonlight\n\n\[1 more line; continue with offset=3\]$/);
+
+    // REST PATCH accepts the same multi-edit form (used by the CLI)
+    const restPatch = await fetch(`${baseUrl}/v1/file`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${RW_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: "projects/alpha/plan.md",
+        edits: [{ old_str: "- [ ]", new_str: "- [x]", replace_all: true }],
+      }),
     });
-    assert.equal(stalePatch.json.result.isError, true);
-    assert.match(stalePatch.json.result.content[0].text, /conflict/i);
+    assert.equal(restPatch.status, 200);
+    assert.equal(await sh("grep -c '\\[x\\]' projects/alpha/plan.md"), "2");
 
-    const readAfterPatch = await mcpPost(baseUrl, RO_TOKEN, {
-      jsonrpc: "2.0",
-      id: 10,
-      method: "tools/call",
-      params: { name: "drive_read", arguments: { path: "notes/mcp-test.md" } },
-    });
-    assert.match(readAfterPatch.json.result.content[0].text, /Seq: 2/);
-    assert.match(readAfterPatch.json.result.content[0].text, /moonlight/);
+    // 5. Move, delete, history, read an old version, restore, df
+    const moved = await call(RW_TOKEN, "drive_move", { from: "notes/mcp-test.md", to: "notes/mcp-renamed.md" });
+    assert.equal(moved.isError, undefined);
+    assert.equal(JSON.parse(moved.content[0].text).to, "notes/mcp-renamed.md");
 
-    // 5. Move, history, delete, restore, health
-    const moved = await mcpPost(baseUrl, RW_TOKEN, {
-      jsonrpc: "2.0",
-      id: 11,
-      method: "tools/call",
-      params: { name: "drive_move", arguments: { from: "notes/mcp-test.md", to: "notes/mcp-renamed.md" } },
-    });
-    assert.equal(moved.json.result.isError, undefined);
-    assert.equal(JSON.parse(moved.json.result.content[0].text).to, "notes/mcp-renamed.md");
+    const del = await call(RW_TOKEN, "drive_delete", { path: "notes/mcp-renamed.md" });
+    assert.equal(JSON.parse(del.content[0].text).deleted, true);
+    assert.match(await sh("ls notes"), /cannot access 'notes'/); // folders are implicit: gone with their last file
 
-    const del = await mcpPost(baseUrl, RW_TOKEN, {
-      jsonrpc: "2.0",
-      id: 12,
-      method: "tools/call",
-      params: { name: "drive_delete", arguments: { path: "notes/mcp-renamed.md" } },
-    });
-    assert.equal(JSON.parse(del.json.result.content[0].text).deleted, true);
+    const hist = await sh("history notes/mcp-renamed.md");
+    const histLines = hist.split("\n").slice(1);
+    assert.match(histLines[0], /deleted/);
+    const liveLine = histLines.find((l) => !/deleted/.test(l));
+    assert.ok(liveLine, hist);
+    const oldSeq = parseInt(liveLine.trim().split(/\s+/)[0], 10);
 
-    const hist = await mcpPost(baseUrl, RO_TOKEN, {
-      jsonrpc: "2.0",
-      id: 13,
-      method: "tools/call",
-      params: { name: "drive_history", arguments: { path: "notes/mcp-renamed.md" } },
-    });
-    const histData = JSON.parse(hist.json.result.content[0].text);
-    const nonDeletedVer = histData.versions.find((v) => !v.deleted);
-    assert.ok(nonDeletedVer);
+    const oldVersion = await call(RO_TOKEN, "drive_read", { path: "notes/mcp-renamed.md", version: oldSeq });
+    assert.equal(oldVersion.isError, undefined, oldVersion.content[0].text);
+    assert.match(oldVersion.content[0].text, /moonlight/);
 
-    const histSnap = await mcpPost(baseUrl, RO_TOKEN, {
-      jsonrpc: "2.0",
-      id: 130,
-      method: "tools/call",
-      params: { name: "drive_history", arguments: { path: "notes/mcp-renamed.md", seq: nonDeletedVer.seq } },
-    });
-    assert.equal(histSnap.json.result.isError, undefined);
-    assert.match(histSnap.json.result.content[0].text, /moonlight/);
+    const restored = await call(RW_TOKEN, "drive_restore", { path: "notes/mcp-renamed.md", seq: oldSeq });
+    assert.equal(restored.isError, undefined);
+    assert.equal(await sh("ls notes"), "mcp-renamed.md");
+    assert.match(await sh("df"), /live_files: 2\n/);
 
-    const restored = await mcpPost(baseUrl, RW_TOKEN, {
-      jsonrpc: "2.0",
-      id: 14,
-      method: "tools/call",
-      params: { name: "drive_restore", arguments: { path: "notes/mcp-renamed.md", seq: nonDeletedVer.seq } },
-    });
-    assert.equal(restored.json.result.isError, undefined);
-
-    const health = await mcpPost(baseUrl, RO_TOKEN, {
-      jsonrpc: "2.0",
-      id: 15,
-      method: "tools/call",
-      params: { name: "drive_health", arguments: {} },
-    });
-    assert.ok(JSON.parse(health.json.result.content[0].text).live_files >= 1);
-
-    // 6. Large UTF-8 text (> 256 KiB) spills to R2 on drive_write and reads back cleanly via drive_read
+    // 6. Large UTF-8 text (> 256 KiB) spills to R2 on drive_write; drive_read and drive_sh read it back from R2
     const largeText = "line-of-text-for-r2-spill\n".repeat(12_000); // ~312 KiB
-    const bigWrite = await mcpPost(baseUrl, RW_TOKEN, {
-      jsonrpc: "2.0",
-      id: 16,
-      method: "tools/call",
-      params: { name: "drive_write", arguments: { path: "notes/big-r2.md", content: largeText } },
-    });
-    assert.equal(bigWrite.json.result.isError, undefined);
-    const bigMeta = JSON.parse(bigWrite.json.result.content[0].text);
+    const bigWrite = await call(RW_TOKEN, "drive_write", { path: "notes/big-r2.md", content: largeText });
+    assert.equal(bigWrite.isError, undefined);
+    const bigMeta = JSON.parse(bigWrite.content[0].text);
     assert.equal(bigMeta.storage, "r2");
 
-    const bigRead = await mcpPost(baseUrl, RO_TOKEN, {
-      jsonrpc: "2.0",
-      id: 17,
-      method: "tools/call",
-      params: { name: "drive_read", arguments: { path: "notes/big-r2.md" } },
-    });
-    assert.equal(bigRead.json.result.isError, undefined);
-    assert.ok(bigRead.json.result.content[0].text.endsWith(largeText));
+    const bigRead = await call(RO_TOKEN, "drive_read", { path: "notes/big-r2.md", offset: 11_999 });
+    assert.equal(bigRead.isError, undefined);
+    assert.match(bigRead.content[0].text, /Lines: 11999-12000 of 12000\n\n 11999\tline-of-text-for-r2-spill\n 12000\tline-of-text-for-r2-spill$/);
+    assert.equal(await sh("grep -c spill notes/big-r2.md"), "12000");
+    assert.equal(await sh("wc -l notes/big-r2.md"), "12000 notes/big-r2.md");
   } catch (err) {
     console.error("wrangler logs:\n" + logs);
     throw err;

@@ -35,6 +35,16 @@ import {
   validateContent,
 } from "./paths.ts";
 import { resolveR2S3Config } from "./r2-s3.ts";
+import { isTextLikeContentType, runShell, type ShellFile, type ShellFs, type ShellResult } from "./shell.ts";
+
+/** Max size of an R2-backed text file the shell will read inline. */
+const SHELL_MAX_R2_TEXT_BYTES = 2 * 1024 * 1024;
+
+export interface PatchEdit {
+  oldStr: string;
+  newStr: string;
+  replaceAll?: boolean;
+}
 
 export type StorageKind = "inline" | "r2";
 
@@ -181,6 +191,7 @@ function toFileMeta(row: Omit<RawFileRow, "content" | "path_lower">): FileMeta {
 }
 
 const MAX_IN_FLIGHT_BLOBS = 10_000;
+const MAX_PATCH_EDITS = 100;
 
 export class ClankerDriveDO extends DurableObject<Env> {
   private sql: SqlStorage;
@@ -317,6 +328,12 @@ export class ClankerDriveDO extends DurableObject<Env> {
   /** Release an in-flight blob lease (called on upload/offload error or completion). */
   async releaseBlobLease(blobKey: string, leaseId: string): Promise<void> {
     this.removeInFlightLease(blobKey, leaseId);
+  }
+
+  /** The largest file putFile accepts for this token: the R2-backed limit, or the inline cap without R2. */
+  private putMaxBytes(cap?: number): number {
+    if (this.hasR2()) return this.effectiveMaxFileBytes(cap);
+    return cap !== undefined && Number.isSafeInteger(cap) && cap > 0 ? Math.min(MAX_FILE_BYTES, cap) : MAX_FILE_BYTES;
   }
 
   private effectiveMaxFileBytes(cap?: number): number {
@@ -1265,6 +1282,82 @@ export class ClankerDriveDO extends DurableObject<Env> {
     });
   }
 
+  /**
+   * Run a read-only drive_sh command line over this drive's live files. Executes inside the DO so
+   * grep/cat read SQLite rows directly; R2-backed text (<= 2 MiB) is fetched on demand.
+   */
+  async shell(opts: { command: string; pathPrefixes?: string[]; maxFileBytes?: number }): Promise<DoResult<ShellResult>> {
+    if (typeof opts.command !== "string" || !opts.command.trim()) {
+      return { ok: false, status: 400, code: "invalid_command", message: "command must be a non-empty string" };
+    }
+    const pathPrefixes = canonicalizePathPrefixes(opts.pathPrefixes);
+    const inScope = (path: string) => pathPrefixes === undefined || isPathAllowedByPrefixes(path.toLowerCase(), pathPrefixes);
+    const fs: ShellFs = {
+      files: async () => {
+        const res = await this.listFiles({ pathPrefixes: opts.pathPrefixes });
+        if (!res.ok) return [];
+        return res.data.files.map(
+          (f): ShellFile => ({
+            path: f.path,
+            size: f.size,
+            seq: f.seq,
+            updated_at: f.updated_at,
+            updated_by: f.updated_by,
+            content_type: f.content_type,
+            storage: f.storage,
+            hash: f.hash,
+          }),
+        );
+      },
+      readText: async (file) => {
+        if (!inScope(file.path)) return null;
+        const row = this.sql
+          .exec(`SELECT content, storage, blob_key, size, content_type FROM files WHERE path = ? AND deleted = 0`, file.path)
+          .toArray()[0] as { content: string; storage: string; blob_key: string | null; size: number; content_type: string } | undefined;
+        if (!row) return null;
+        if (normStorage(row.storage) === "inline") return row.content;
+        const bucket = this.env.DRIVE_BUCKET;
+        if (!bucket || !row.blob_key || row.size > SHELL_MAX_R2_TEXT_BYTES || !isTextLikeContentType(row.content_type)) {
+          return null;
+        }
+        const obj = await bucket.get(row.blob_key);
+        if (!obj) return null;
+        try {
+          return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(await obj.arrayBuffer());
+        } catch {
+          return null;
+        }
+      },
+      search: async (query, prefix, limit) => {
+        const res = await this.search({ q: query, prefix, limit, pathPrefixes: opts.pathPrefixes });
+        return res.ok ? res.data.hits.map((h) => ({ path: h.path, seq: h.seq, snippet: h.snippet })) : res.message;
+      },
+      history: async (path) => {
+        let normalized: string;
+        try {
+          normalized = normalizePath(path).path;
+        } catch (err) {
+          return err instanceof Error ? err.message : "invalid path";
+        }
+        if (!inScope(normalized)) return `'${normalized}' is outside token path scope`;
+        const res = await this.history({ path: normalized });
+        if (!res.ok) return res.message;
+        return (res.data.versions ?? []).map((v) => ({
+          seq: v.seq,
+          size: v.size,
+          deleted: v.deleted,
+          updated_at: v.updated_at,
+          updated_by: v.updated_by,
+        }));
+      },
+      info: async () => {
+        const res = await this.health({ maxFileBytes: opts.maxFileBytes });
+        return res.ok ? res.data : { error: res.message };
+      },
+    };
+    return { ok: true, data: await runShell(opts.command, fs) };
+  }
+
   async health(opts?: { maxFileBytes?: number }): Promise<
     DoResult<{
       live_files: number;
@@ -1352,11 +1445,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
   }): Promise<DoResult<FileRecord & { unchanged?: boolean }>> {
     let normalized: { path: string; pathLower: string };
     let validated: { content: string; size: number };
-    const cappedNoR2 =
-      opts.maxFileBytes !== undefined && Number.isSafeInteger(opts.maxFileBytes) && opts.maxFileBytes > 0
-        ? Math.min(MAX_FILE_BYTES, opts.maxFileBytes)
-        : MAX_FILE_BYTES;
-    const maxAllowed = this.hasR2() ? this.effectiveMaxFileBytes(opts.maxFileBytes) : cappedNoR2;
+    const maxAllowed = this.putMaxBytes(opts.maxFileBytes);
     try {
       normalized = normalizePath(opts.path);
       validated = validateContent(opts.content, maxAllowed);
@@ -1870,8 +1959,11 @@ export class ClankerDriveDO extends DurableObject<Env> {
 
   async patchFile(opts: {
     path: string;
-    oldStr: string;
-    newStr: string;
+    /** Single edit (legacy form); ignored when `edits` is given. */
+    oldStr?: string;
+    newStr?: string;
+    /** Edits applied in order, all-or-nothing. */
+    edits?: PatchEdit[];
     baseSeq?: number;
     actor: string;
     maxFileBytes?: number;
@@ -1879,14 +1971,28 @@ export class ClankerDriveDO extends DurableObject<Env> {
     storageOffsetBytes?: number;
   }): Promise<DoResult<FileRecord & { unchanged?: boolean }>> {
     let normalized: { path: string; pathLower: string };
+    let edits: PatchEdit[];
     try {
       normalized = normalizePath(opts.path);
-      if (typeof opts.oldStr !== "string" || opts.oldStr.length === 0) {
-        throw new DriveError(400, "invalid_patch", "old_str must be a non-empty string");
+      edits = opts.edits !== undefined ? opts.edits : [{ oldStr: opts.oldStr as string, newStr: opts.newStr as string }];
+      if (!Array.isArray(edits) || edits.length === 0) {
+        throw new DriveError(400, "invalid_patch", "edits must be a non-empty array");
       }
-      if (typeof opts.newStr !== "string") {
-        throw new DriveError(400, "invalid_patch", "new_str must be a string");
+      if (edits.length > MAX_PATCH_EDITS) {
+        throw new DriveError(400, "invalid_patch", `at most ${MAX_PATCH_EDITS} edits per patch`);
       }
+      edits.forEach((e, i) => {
+        const where = edits.length > 1 ? ` (edit ${i + 1})` : "";
+        if (typeof e?.oldStr !== "string" || e.oldStr.length === 0) {
+          throw new DriveError(400, "invalid_patch", `old_str must be a non-empty string${where}`);
+        }
+        if (typeof e.newStr !== "string") {
+          throw new DriveError(400, "invalid_patch", `new_str must be a string${where}`);
+        }
+        if (e.replaceAll !== undefined && typeof e.replaceAll !== "boolean") {
+          throw new DriveError(400, "invalid_patch", `replace_all must be a boolean${where}`);
+        }
+      });
     } catch (err) {
       if (err instanceof DriveError) {
         return { ok: false, status: err.status, code: err.code, message: err.message, details: err.details };
@@ -1924,21 +2030,49 @@ export class ClankerDriveDO extends DurableObject<Env> {
       };
     }
 
-    const firstIdx = existing.content.indexOf(opts.oldStr);
-    if (firstIdx === -1) {
-      return { ok: false, status: 400, code: "no_match", message: "old_str not found in file" };
+    // Patching works on inline text in memory, so cap the result at the inline-era 2 MiB limit (or the token's lower
+    // limit) and check before each string is built: replace_all across many edits can otherwise grow it exponentially.
+    // UTF-16 length never exceeds UTF-8 byte length, so a length over the cap is always over in bytes too.
+    const maxAllowed = Math.min(MAX_FILE_BYTES, this.putMaxBytes(opts.maxFileBytes));
+    const tooLarge = (chars: number, i: number): DoResult<never> => ({
+      ok: false,
+      status: 413,
+      code: "file_too_large",
+      message: `edit ${i + 1} would make the file exceed ${maxAllowed} bytes, the most an edit can produce; no edits were applied (use write for larger files)`,
+      details: { edit: i + 1, max_bytes: maxAllowed, size: chars },
+    });
+    let nextContent = existing.content;
+    for (let i = 0; i < edits.length; i++) {
+      const e = edits[i]!;
+      const where = edits.length > 1 ? ` (edit ${i + 1} of ${edits.length}; no edits were applied)` : "";
+      const firstIdx = nextContent.indexOf(e.oldStr);
+      if (firstIdx === -1) {
+        return { ok: false, status: 400, code: "no_match", message: `old_str not found in file${where}`, details: { edit: i + 1 } };
+      }
+      if (e.replaceAll) {
+        // Count occurrences without materializing them, stopping as soon as the result is known to be too large.
+        const growth = e.newStr.length - e.oldStr.length;
+        let projected = nextContent.length;
+        for (let at = firstIdx; at !== -1; at = nextContent.indexOf(e.oldStr, at + e.oldStr.length)) {
+          projected += growth;
+          if (projected > maxAllowed) return tooLarge(projected, i);
+        }
+        nextContent = nextContent.split(e.oldStr).join(e.newStr);
+        continue;
+      }
+      if (nextContent.indexOf(e.oldStr, firstIdx + 1) !== -1) {
+        return {
+          ok: false,
+          status: 400,
+          code: "ambiguous_match",
+          message: `old_str matches multiple places; include more surrounding context or set replace_all${where}`,
+          details: { edit: i + 1 },
+        };
+      }
+      const projected = nextContent.length + e.newStr.length - e.oldStr.length;
+      if (projected > maxAllowed) return tooLarge(projected, i);
+      nextContent = nextContent.slice(0, firstIdx) + e.newStr + nextContent.slice(firstIdx + e.oldStr.length);
     }
-    if (existing.content.indexOf(opts.oldStr, firstIdx + 1) !== -1) {
-      return {
-        ok: false,
-        status: 400,
-        code: "ambiguous_match",
-        message: "old_str matches multiple places; include more surrounding context",
-      };
-    }
-
-    const nextContent =
-      existing.content.slice(0, firstIdx) + opts.newStr + existing.content.slice(firstIdx + opts.oldStr.length);
 
     return this.putFile({
       path: normalized.path,

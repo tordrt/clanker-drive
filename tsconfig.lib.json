@@ -24,6 +24,7 @@
     "worker/src/auth.ts",
     "worker/src/paths.ts",
     "worker/src/r2-s3.ts",
+    "worker/src/shell.ts",
     "worker/src/env.d.ts"
   ]
 }

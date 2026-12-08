@@ -4,7 +4,10 @@
 import type { Principal, Scope } from "./auth.ts";
 
 export type McpPrincipal = Principal & { actor?: string };
-import type { DoResult, FileMeta, FileRecord, SearchHit, VersionSummary } from "./drive-do.ts";
+import type { DoResult, FileRecord, PatchEdit, VersionSummary } from "./drive-do.ts";
+import { formatShellResult, isTextLikeContentType, MAX_SHELL_COMMAND_CHARS, type ShellResult } from "./shell.ts";
+
+export { isTextLikeContentType };
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"] as const;
 export const DEFAULT_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
@@ -12,6 +15,8 @@ export const DEFAULT_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
 const MAX_R2_TEXT_READ_BYTES = 2 * 1024 * 1024; // 2 MiB max inline text read from R2
 export const MAX_BATCH_SIZE = 20;
 const MAX_BATCH_R2_TEXT_BYTES = 4 * 1024 * 1024; // 4 MiB cumulative R2 text reads per batch
+const MAX_READ_LINES = 2000; // default and max lines per drive_read
+const MAX_READ_CHARS = 100_000; // drive_read stops before exceeding this many characters
 
 export interface McpToolAnnotations {
   title?: string;
@@ -37,117 +42,68 @@ interface InternalToolDef extends McpToolDefinition {
   scope: Scope;
 }
 
+const READ_ONLY_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+} as const;
+
 const TOOL_DEFS: readonly InternalToolDef[] = [
   {
-    name: "drive_list",
+    name: "drive_sh",
     scope: "ro",
-    description: "List live files in clanker-drive, optionally filtered by a path prefix (e.g. 'notes/' or 'projects/alpha/').",
+    description:
+      "Run a read-only shell command over the drive to explore, search and read files. Paths are relative to the drive root. " +
+      "Commands: ls, tree, cat, head, tail, grep (directories are searched recursively; basic regex by default, -E for extended), " +
+      "rg, find, wc, sort, uniq, cut, tr, sed (read-only: p d q s///), xargs, echo, printf, basename, dirname, plus " +
+      "`search QUERY` (ranked full-text search with snippets), `stat PATH` (seq, size, author), `history PATH` (versions) and `df` (usage and limits). " +
+      "Pipes, &&, ||, ;, quotes, globs (*, **, ?, {a,b}), 2>/dev/null and `cd DIR &&` work. " +
+      "No variables, $(...), subshells or writes: change files with drive_write / drive_edit / drive_move / drive_delete. " +
+      "Output is capped at about 60,000 characters. Example: grep -rn -i 'todo' notes/ | head -20",
     inputSchema: {
       type: "object",
       properties: {
-        prefix: { type: "string", description: "Optional path prefix filter (e.g. 'notes/')." },
+        command: { type: "string", description: "Command line to run, e.g. `ls -l projects/` or `grep -rl 'meeting' . | xargs head -5`." },
       },
+      required: ["command"],
       additionalProperties: false,
     },
-    annotations: {
-      title: "List Drive Files",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "drive_search",
-    scope: "ro",
-    description: "Full-text search across Markdown/text notes (and path search for binary/R2 files).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        query: { type: "string", description: "Search query text." },
-        prefix: { type: "string", description: "Optional path prefix filter." },
-        limit: { type: "integer", minimum: 1, maximum: 100, description: "Max results (default 20, max 100)." },
-      },
-      required: ["query"],
-      additionalProperties: false,
-    },
-    annotations: {
-      title: "Search Drive",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
+    annotations: { title: "Drive Shell (read-only)", ...READ_ONLY_ANNOTATIONS },
   },
   {
     name: "drive_read",
     scope: "ro",
-    description: "Read a file's metadata and text content by path. Returns seq for optimistic concurrency (base_seq).",
+    description:
+      "Read a text file with line numbers (each line is `<number><TAB><text>`; strip the prefix before quoting text in drive_edit). " +
+      "Reads up to 2000 lines; use offset/limit for long files. The header shows the file's seq: pass it as base_seq to write tools to detect concurrent changes. " +
+      "Pass version (a seq from `history PATH` in drive_sh) to read an earlier version.",
     inputSchema: {
       type: "object",
       properties: {
         path: { type: "string", description: "Relative file path in the drive (e.g. 'notes/todo.md')." },
+        offset: { type: "integer", minimum: 1, description: "First line to return, counted from 1 (default 1)." },
+        limit: { type: "integer", minimum: 1, maximum: MAX_READ_LINES, description: `Maximum lines to return (default and max ${MAX_READ_LINES}).` },
+        version: { type: "integer", minimum: 1, description: "Optional historical version seq to read instead of the live file." },
       },
       required: ["path"],
       additionalProperties: false,
     },
-    annotations: {
-      title: "Read Drive File",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "drive_history",
-    scope: "ro",
-    description: "List historical versions of a file, or read a specific historical snapshot when seq is provided.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        path: { type: "string", description: "Relative file path." },
-        seq: { type: "integer", minimum: 1, description: "Optional version sequence number to read a specific snapshot." },
-      },
-      required: ["path"],
-      additionalProperties: false,
-    },
-    annotations: {
-      title: "File Version History",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "drive_health",
-    scope: "ro",
-    description: "Get clanker-drive health, file/version counts, storage usage, and server capabilities.",
-    inputSchema: {
-      type: "object",
-      properties: {},
-      additionalProperties: false,
-    },
-    annotations: {
-      title: "Drive Health",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
+    annotations: { title: "Read Drive File", ...READ_ONLY_ANNOTATIONS },
   },
   {
     name: "drive_write",
     scope: "rw",
-    description: "Create or replace a UTF-8 text/Markdown file in clanker-drive. Pass base_seq for optimistic concurrency.",
+    description:
+      "Create a UTF-8 text/Markdown file, or replace its whole content. Prefer drive_edit for changes to existing files. " +
+      "Pass base_seq (from drive_read) to fail instead of overwriting someone else's change, or base_seq 0 to require that the file does not exist yet.",
     inputSchema: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Relative file path (e.g. 'notes/meeting.md')." },
+        path: { type: "string", description: "Relative file path (e.g. 'notes/meeting.md'). Parent folders are implicit." },
         content: { type: "string", description: "Full UTF-8 text content of the file." },
         content_type: { type: "string", description: "Optional MIME type (default 'text/markdown; charset=utf-8')." },
-        base_seq: { type: "integer", minimum: 0, description: "Optional expected current seq (0 to require file does not exist)." },
+        base_seq: { type: "integer", minimum: 0, description: "Optional expected current seq (0 = file must not exist)." },
         force: { type: "boolean", description: "Overwrite without checking base_seq." },
       },
       required: ["path", "content"],
@@ -156,50 +112,44 @@ const TOOL_DEFS: readonly InternalToolDef[] = [
     annotations: {
       title: "Write Drive File",
       readOnlyHint: false,
-      destructiveHint: false,
+      destructiveHint: true,
       idempotentHint: true,
       openWorldHint: false,
     },
   },
   {
-    name: "drive_patch",
+    name: "drive_edit",
     scope: "rw",
-    description: "Edit an existing text file by replacing a unique exact substring (old_str) with new_str.",
+    description:
+      "Edit a text file by exact string replacement. Each edit's old_str must occur exactly once in the file (include enough surrounding lines to make it unique) " +
+      "unless replace_all is true. Edits apply in order and all-or-nothing: if one fails, nothing changes. Optional base_seq guards against concurrent changes.",
     inputSchema: {
       type: "object",
       properties: {
         path: { type: "string", description: "Relative file path." },
-        old_str: { type: "string", description: "Exact substring to replace (must occur exactly once in the file)." },
-        new_str: { type: "string", description: "Replacement text." },
+        edits: {
+          type: "array",
+          minItems: 1,
+          maxItems: 100,
+          description: "Replacements, applied in order.",
+          items: {
+            type: "object",
+            properties: {
+              old_str: { type: "string", description: "Exact text to replace (no line-number prefixes)." },
+              new_str: { type: "string", description: "Replacement text (empty string deletes old_str)." },
+              replace_all: { type: "boolean", description: "Replace every occurrence instead of requiring exactly one." },
+            },
+            required: ["old_str", "new_str"],
+            additionalProperties: false,
+          },
+        },
         base_seq: { type: "integer", minimum: 0, description: "Optional expected current seq for optimistic concurrency." },
       },
-      required: ["path", "old_str", "new_str"],
+      required: ["path", "edits"],
       additionalProperties: false,
     },
     annotations: {
-      title: "Patch Drive File",
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "drive_delete",
-    scope: "rw",
-    description: "Soft-delete a file (creates a tombstone; previous versions remain recoverable via drive_history and drive_restore).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        path: { type: "string", description: "Relative file path to delete." },
-        base_seq: { type: "integer", minimum: 0, description: "Optional expected current seq." },
-        force: { type: "boolean", description: "Delete without checking base_seq." },
-      },
-      required: ["path"],
-      additionalProperties: false,
-    },
-    annotations: {
-      title: "Delete Drive File",
+      title: "Edit Drive File",
       readOnlyHint: false,
       destructiveHint: true,
       idempotentHint: false,
@@ -223,15 +173,37 @@ const TOOL_DEFS: readonly InternalToolDef[] = [
     annotations: {
       title: "Move Drive File",
       readOnlyHint: false,
-      destructiveHint: false,
+      destructiveHint: true,
       idempotentHint: false,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "drive_delete",
+    scope: "rw",
+    description: "Delete a file. Earlier versions stay recoverable with drive_restore (list them with `history PATH` in drive_sh).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Relative file path to delete." },
+        base_seq: { type: "integer", minimum: 0, description: "Optional expected current seq." },
+        force: { type: "boolean", description: "Delete without checking base_seq." },
+      },
+      required: ["path"],
+      additionalProperties: false,
+    },
+    annotations: {
+      title: "Delete Drive File",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
       openWorldHint: false,
     },
   },
   {
     name: "drive_restore",
     scope: "rw",
-    description: "Restore a file to a previous historical version (or undelete it) using a seq from drive_history.",
+    description: "Restore a file to an earlier version, or undelete it, using a seq from `history PATH` in drive_sh.",
     inputSchema: {
       type: "object",
       properties: {
@@ -242,7 +214,7 @@ const TOOL_DEFS: readonly InternalToolDef[] = [
       additionalProperties: false,
     },
     annotations: {
-      title: "Restore Drive File",
+      title: "Restore Drive File Version",
       readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: true,
@@ -258,19 +230,13 @@ export function listToolsForScope(scope: Scope): McpToolDefinition[] {
 }
 
 export interface McpBackend {
-  listFiles(opts: { prefix?: string }): Promise<DoResult<{ count: number; latest_seq: number; files: FileMeta[] }>>;
-  search(opts: {
-    q: string;
-    prefix?: string;
-    limit?: number;
-  }): Promise<DoResult<{ query: string; mode: "fts" | "like"; hits: SearchHit[] }>>;
   getFile(opts: { path: string }): Promise<DoResult<FileRecord>>;
   readR2Text?(blobKey: string, maxBytes: number): Promise<string | null>;
   history(opts: {
     path: string;
     seq?: number;
   }): Promise<DoResult<{ path: string; versions?: VersionSummary[]; version?: FileRecord }>>;
-  health(): Promise<DoResult<Record<string, unknown>>>;
+  shell(opts: { command: string }): Promise<DoResult<ShellResult>>;
   putFile(opts: {
     path: string;
     content: string;
@@ -281,8 +247,7 @@ export interface McpBackend {
   }): Promise<DoResult<FileRecord & { unchanged?: boolean }>>;
   patchFile(opts: {
     path: string;
-    oldStr: string;
-    newStr: string;
+    edits: PatchEdit[];
     baseSeq?: number;
     actor: string;
   }): Promise<DoResult<FileRecord & { unchanged?: boolean }>>;
@@ -348,56 +313,64 @@ function parseRequiredString(v: unknown, name: string): { ok: true; value: strin
   return { ok: true, value: v };
 }
 
-export function isTextLikeContentType(ct: string | undefined): boolean {
-  if (!ct) return true;
-  const mime = ct.split(";")[0].trim().toLowerCase();
-  if (mime.startsWith("text/")) return true;
-  return (
-    mime === "application/json" ||
-    mime === "application/xml" ||
-    mime === "application/javascript" ||
-    mime === "application/typescript" ||
-    mime === "application/yaml" ||
-    mime === "application/x-yaml" ||
-    mime === "application/toml" ||
-    mime === "application/x-sh" ||
-    mime.endsWith("+json") ||
-    mime.endsWith("+xml")
-  );
-}
-
-async function formatFileRecordForRead(
+/** Text of a record, or a bracketed note explaining why it cannot be shown. */
+async function recordText(
   rec: FileRecord,
   backend: McpBackend,
   r2Budget?: { remainingBytes: number },
-): Promise<string> {
-  const header =
-    `Path: ${rec.path}\n` +
-    `Seq: ${rec.seq} | Size: ${rec.size} | Updated: ${rec.updated_at} | Storage: ${rec.storage} | Content-Type: ${rec.content_type}`;
-
-  if (rec.deleted) {
-    return `${header}\n\n[Deleted tombstone — this version represents a deletion.]`;
-  }
-
-  if (rec.storage === "inline") {
-    return `${header}\n\n${rec.content}`;
-  }
-
+): Promise<{ text: string } | { note: string }> {
+  if (rec.deleted) return { note: "[Deleted tombstone — this version represents a deletion.]" };
+  if (rec.storage === "inline") return { text: rec.content };
   if (rec.size <= MAX_R2_TEXT_READ_BYTES && isTextLikeContentType(rec.content_type)) {
     if (r2Budget && rec.size > r2Budget.remainingBytes) {
-      return `${header}\n\n[R2-backed file (${rec.size} bytes, sha256=${rec.hash}); skipped inline read due to batch size budget.]`;
+      return { note: `[R2-backed file (${rec.size} bytes, sha256=${rec.hash}); skipped inline read due to batch size budget.]` };
     }
     if (rec.blob_key && backend.readR2Text) {
       const text = await backend.readR2Text(rec.blob_key, MAX_R2_TEXT_READ_BYTES);
       if (text !== null) {
         if (r2Budget) r2Budget.remainingBytes -= rec.size;
-        return `${header}\n\n${text}`;
+        return { text };
       }
     }
-    return `${header}\n\n[R2-backed file (${rec.size} bytes, sha256=${rec.hash}); text content could not be read inline.]`;
+    return { note: `[R2-backed file (${rec.size} bytes, sha256=${rec.hash}); text content could not be read inline.]` };
   }
+  return { note: `[Binary or large R2-backed file (${rec.size} bytes, sha256=${rec.hash}); cannot display inline as text.]` };
+}
 
-  return `${header}\n\n[Binary or large R2-backed file (${rec.size} bytes, sha256=${rec.hash}); cannot display inline as text.]`;
+async function formatFileRecordForRead(
+  rec: FileRecord,
+  backend: McpBackend,
+  window: { offset?: number; limit?: number },
+  r2Budget?: { remainingBytes: number },
+): Promise<string> {
+  const header =
+    `Path: ${rec.path}\n` +
+    `Seq: ${rec.seq} | Size: ${rec.size} | Updated: ${rec.updated_at} by ${rec.updated_by} | Content-Type: ${rec.content_type}`;
+  const body = await recordText(rec, backend, r2Budget);
+  if ("note" in body) return `${header}\n\n${body.note}`;
+
+  const lines = body.text === "" ? [] : body.text.split("\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  const total = lines.length;
+  if (total === 0) return `${header}\nLines: 0 (empty file)`;
+  const start = Math.max(1, window.offset ?? 1);
+  if (start > total) {
+    return `${header}\nLines: none (offset ${start} is past the end; the file has ${total} line${total === 1 ? "" : "s"})`;
+  }
+  const maxLines = Math.min(MAX_READ_LINES, window.limit ?? MAX_READ_LINES);
+  const out: string[] = [];
+  let chars = 0;
+  let end = start - 1;
+  for (let i = start - 1; i < total && out.length < maxLines; i++) {
+    const line = `${String(i + 1).padStart(6)}\t${lines[i]}`;
+    if (out.length > 0 && chars + line.length > MAX_READ_CHARS) break;
+    out.push(line);
+    chars += line.length + 1;
+    end = i + 1;
+  }
+  let footer = "";
+  if (end < total) footer = `\n\n[${total - end} more line${total - end === 1 ? "" : "s"}; continue with offset=${end + 1}]`;
+  return `${header}\nLines: ${start}-${end} of ${total}\n\n${out.join("\n")}${footer}`;
 }
 
 function fileSummary(rec: FileRecord & { unchanged?: boolean }): Record<string, unknown> {
@@ -414,6 +387,29 @@ function fileSummary(rec: FileRecord & { unchanged?: boolean }): Record<string, 
   };
 }
 
+function parseEdits(v: unknown): { ok: true; value: PatchEdit[] } | { ok: false; error: ToolCallResult } {
+  if (!Array.isArray(v) || v.length === 0) {
+    return { ok: false, error: errText("invalid_arguments", "'edits' must be a non-empty array of {old_str, new_str, replace_all?}") };
+  }
+  const edits: PatchEdit[] = [];
+  for (let i = 0; i < v.length; i++) {
+    const e = v[i];
+    const where = `edits[${i}]`;
+    if (!isPlainObject(e)) return { ok: false, error: errText("invalid_arguments", `'${where}' must be an object`) };
+    if (typeof e.old_str !== "string" || e.old_str.length === 0) {
+      return { ok: false, error: errText("invalid_arguments", `'${where}.old_str' must be a non-empty string`) };
+    }
+    if (typeof e.new_str !== "string") {
+      return { ok: false, error: errText("invalid_arguments", `'${where}.new_str' must be a string`) };
+    }
+    if (e.replace_all !== undefined && typeof e.replace_all !== "boolean") {
+      return { ok: false, error: errText("invalid_arguments", `'${where}.replace_all' must be a boolean`) };
+    }
+    edits.push({ oldStr: e.old_str, newStr: e.new_str, ...(e.replace_all ? { replaceAll: true } : {}) });
+  }
+  return { ok: true, value: edits };
+}
+
 async function executeTool(
   tool: InternalToolDef,
   args: Record<string, unknown>,
@@ -427,63 +423,40 @@ async function executeTool(
   const actor = principal.actor || principal.label;
 
   switch (tool.name) {
-    case "drive_list": {
-      if (args.prefix !== undefined && typeof args.prefix !== "string") {
-        return errText("invalid_arguments", "'prefix' must be a string");
+    case "drive_sh": {
+      const command = parseRequiredString(args.command, "command");
+      if (!command.ok) return command.error;
+      if (!command.value.trim()) return errText("invalid_arguments", "'command' must not be empty");
+      if (command.value.length > MAX_SHELL_COMMAND_CHARS) {
+        return errText("invalid_arguments", `'command' exceeds ${MAX_SHELL_COMMAND_CHARS} characters`);
       }
-      const res = await backend.listFiles({ prefix: args.prefix as string | undefined });
+      const res = await backend.shell({ command: command.value });
       if (!res.ok) return errText(res.code, res.message, res.details);
-      return okText(JSON.stringify(res.data, null, 2));
-    }
-
-    case "drive_search": {
-      const q = parseRequiredString(args.query, "query");
-      if (!q.ok) return q.error;
-      if (args.prefix !== undefined && typeof args.prefix !== "string") {
-        return errText("invalid_arguments", "'prefix' must be a string");
-      }
-      const limit = parseOptionalNonNegInt(args.limit, "limit");
-      if (!limit.ok) return limit.error;
-      if (limit.value !== undefined && (limit.value < 1 || limit.value > 100)) {
-        return errText("invalid_arguments", "'limit' must be an integer between 1 and 100");
-      }
-      const res = await backend.search({
-        q: q.value,
-        prefix: args.prefix as string | undefined,
-        limit: limit.value,
-      });
-      if (!res.ok) return errText(res.code, res.message, res.details);
-      return okText(JSON.stringify(res.data, null, 2));
+      return okText(formatShellResult(res.data));
     }
 
     case "drive_read": {
       const path = parseRequiredString(args.path, "path");
       if (!path.ok) return path.error;
+      const offset = parseOptionalNonNegInt(args.offset, "offset");
+      if (!offset.ok) return offset.error;
+      const limit = parseOptionalNonNegInt(args.limit, "limit");
+      if (!limit.ok) return limit.error;
+      const version = parseOptionalNonNegInt(args.version, "version");
+      if (!version.ok) return version.error;
+      if (offset.value === 0) return errText("invalid_arguments", "'offset' must be a positive integer (lines count from 1)");
+      if (limit.value === 0) return errText("invalid_arguments", "'limit' must be a positive integer");
+      if (version.value === 0) return errText("invalid_arguments", "'version' must be a positive integer");
+      const window = { offset: offset.value, limit: limit.value };
+      if (version.value !== undefined) {
+        const res = await backend.history({ path: path.value, seq: version.value });
+        if (!res.ok) return errText(res.code, res.message, res.details);
+        if (!res.data.version) return errText("not_found", `version ${version.value} of '${path.value}' not found`);
+        return okText(await formatFileRecordForRead(res.data.version, backend, window, r2Budget));
+      }
       const res = await backend.getFile({ path: path.value });
       if (!res.ok) return errText(res.code, res.message, res.details);
-      return okText(await formatFileRecordForRead(res.data, backend, r2Budget));
-    }
-
-    case "drive_history": {
-      const path = parseRequiredString(args.path, "path");
-      if (!path.ok) return path.error;
-      const seq = parseOptionalNonNegInt(args.seq, "seq");
-      if (!seq.ok) return seq.error;
-      if (seq.value === 0) {
-        return errText("invalid_arguments", "'seq' must be a positive integer");
-      }
-      const res = await backend.history({ path: path.value, seq: seq.value });
-      if (!res.ok) return errText(res.code, res.message, res.details);
-      if (res.data.version) {
-        return okText(await formatFileRecordForRead(res.data.version, backend, r2Budget));
-      }
-      return okText(JSON.stringify(res.data, null, 2));
-    }
-
-    case "drive_health": {
-      const res = await backend.health();
-      if (!res.ok) return errText(res.code, res.message, res.details);
-      return okText(JSON.stringify(res.data, null, 2));
+      return okText(await formatFileRecordForRead(res.data, backend, window, r2Budget));
     }
 
     case "drive_write": {
@@ -511,19 +484,16 @@ async function executeTool(
       return okText(JSON.stringify(fileSummary(res.data), null, 2));
     }
 
-    case "drive_patch": {
+    case "drive_edit": {
       const path = parseRequiredString(args.path, "path");
       if (!path.ok) return path.error;
-      const oldStr = parseRequiredString(args.old_str, "old_str");
-      if (!oldStr.ok) return oldStr.error;
-      const newStr = parseRequiredString(args.new_str, "new_str");
-      if (!newStr.ok) return newStr.error;
+      const edits = parseEdits(args.edits);
+      if (!edits.ok) return edits.error;
       const baseSeq = parseOptionalNonNegInt(args.base_seq, "base_seq");
       if (!baseSeq.ok) return baseSeq.error;
       const res = await backend.patchFile({
         path: path.value,
-        oldStr: oldStr.value,
-        newStr: newStr.value,
+        edits: edits.value,
         baseSeq: baseSeq.value,
         actor,
       });
@@ -665,8 +635,9 @@ export async function handleMcpMessage(raw: unknown, opts: HandleMcpOptions): Pr
           },
           instructions:
             "Shared live-synced drive for Markdown notes, project context, and files. " +
-            "Use drive_list or drive_search to discover files, drive_read to inspect them, " +
-            "and drive_write or drive_patch to update them (pass base_seq from drive_read for safe concurrent edits).",
+            "Explore and search with drive_sh (a read-only shell: ls, tree, grep -rn, find, cat, head, `search QUERY`, `history PATH`), " +
+            "read files with drive_read, and change them with drive_edit (exact string replacement) or drive_write (whole file). " +
+            "Pass the seq from drive_read as base_seq when writing so concurrent edits from other agents and machines are never silently overwritten.",
         },
       };
     }

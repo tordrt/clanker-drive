@@ -26,13 +26,9 @@ function makeMockBackend(overrides = {}) {
     updated_by: "agent-rw",
   };
   return {
-    listFiles: async ({ prefix }) => ({
+    shell: async ({ command }) => ({
       ok: true,
-      data: { count: 1, latest_seq: 4, files: [{ ...sampleFile, prefix_echo: prefix }] },
-    }),
-    search: async ({ q }) => ({
-      ok: true,
-      data: { query: q, mode: "fts", hits: [{ path: sampleFile.path, seq: 4, size: 13, snippet: "[Hello]" }] },
+      data: { stdout: `ran: ${command}\n`, stderr: "", exit_code: 0, truncated: false },
     }),
     getFile: async () => ({ ok: true, data: sampleFile }),
     readR2Text: async () => "spilled text content",
@@ -40,7 +36,6 @@ function makeMockBackend(overrides = {}) {
       seq
         ? { ok: true, data: { path, version: { ...sampleFile, seq } } }
         : { ok: true, data: { path, versions: [{ seq: 4, hash: sampleFile.hash, size: 13, deleted: false }] } },
-    health: async () => ({ ok: true, data: { live_files: 1, latest_seq: 4 } }),
     putFile: async ({ path, content }) => ({
       ok: true,
       data: { ...sampleFile, path, content, seq: 5, size: content.length },
@@ -94,8 +89,14 @@ test("notifications return 202 with null body; ping returns empty object", async
 test("tools/list filters by token scope and write calls are rejected for ro tokens", async () => {
   const roTools = listToolsForScope("ro");
   const rwTools = listToolsForScope("rw");
-  assert.equal(roTools.length, 5);
-  assert.equal(rwTools.length, 10);
+  assert.deepEqual(
+    roTools.map((t) => t.name),
+    ["drive_sh", "drive_read"],
+  );
+  assert.deepEqual(
+    rwTools.map((t) => t.name),
+    ["drive_sh", "drive_read", "drive_write", "drive_edit", "drive_move", "drive_delete", "drive_restore"],
+  );
   assert.ok(roTools.every((t) => t.annotations?.readOnlyHint === true));
 
   const backend = makeMockBackend();
@@ -103,7 +104,7 @@ test("tools/list filters by token scope and write calls are rejected for ro toke
     { jsonrpc: "2.0", id: 1, method: "tools/list" },
     { principal: RO_PRINCIPAL, backend, serverVersion: 1 },
   );
-  assert.equal(listRes.result.tools.length, 5);
+  assert.equal(listRes.result.tools.length, 2);
 
   const writeAttempt = await handleMcpMessage(
     {
@@ -126,7 +127,7 @@ test("drive_read formats inline text, R2 text, and R2 binary files appropriately
   );
   assert.equal(inlineRes.result.isError, undefined);
   assert.match(inlineRes.result.content[0].text, /^Path: notes\/hello\.md\nSeq: 4/);
-  assert.match(inlineRes.result.content[0].text, /# Hello\nWorld$/);
+  assert.match(inlineRes.result.content[0].text, /Lines: 1-2 of 2\n\n {5}1\t# Hello\n {5}2\tWorld$/);
 
   const r2TextBackend = makeMockBackend({
     getFile: async () => ({
@@ -150,7 +151,7 @@ test("drive_read formats inline text, R2 text, and R2 binary files appropriately
     { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "drive_read", arguments: { path: "big.md" } } },
     { principal: RO_PRINCIPAL, backend: r2TextBackend, serverVersion: 1 },
   );
-  assert.match(r2TextRes.result.content[0].text, /spilled text content$/);
+  assert.match(r2TextRes.result.content[0].text, /1\tspilled text content$/);
 
   const r2BinBackend = makeMockBackend({
     getFile: async () => ({
@@ -240,13 +241,13 @@ test("JSON-RPC error handling for unknown methods, unknown tools, invalid args, 
   const noName = await handleMcpMessage({ jsonrpc: "2.0", id: 20, method: "tools/call", params: {} }, opts);
   assert.equal(noName.error.code, -32602);
   const badArgsObj = await handleMcpMessage(
-    { jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "drive_list", arguments: "nope" } },
+    { jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "drive_sh", arguments: "nope" } },
     opts,
   );
   assert.equal(badArgsObj.error.code, -32602);
 });
 
-test("drive_search limit bounds, drive_history snapshots/tombstones, drive_restore seq, and backend exceptions", async () => {
+test("drive_read range/version args, tombstones, drive_restore seq, and backend exceptions", async () => {
   const backend = makeMockBackend({
     history: async ({ path, seq }) =>
       seq === 3
@@ -292,23 +293,24 @@ test("drive_search limit bounds, drive_history snapshots/tombstones, drive_resto
   });
   const opts = { principal: RW_PRINCIPAL, backend, serverVersion: 1 };
 
-  for (const badLimit of [0, -1, 101]) {
+  for (const bad of [{ offset: 0 }, { limit: 0 }, { limit: -1 }, { version: 0 }, { offset: "2" }]) {
     const r = await handleMcpMessage(
-      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "drive_search", arguments: { query: "hi", limit: badLimit } } },
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "drive_read", arguments: { path: "notes/hello.md", ...bad } } },
       opts,
     );
-    assert.equal(r.result.isError, true);
+    assert.equal(r.result.isError, true, JSON.stringify(bad));
     assert.match(r.result.content[0].text, /invalid_arguments/);
   }
 
   const snap = await handleMcpMessage(
-    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "drive_history", arguments: { path: "notes/hello.md", seq: 2 } } },
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "drive_read", arguments: { path: "notes/hello.md", version: 2 } } },
     opts,
   );
-  assert.match(snap.result.content[0].text, /historical text$/);
+  assert.match(snap.result.content[0].text, /Seq: 2 /);
+  assert.match(snap.result.content[0].text, /1\thistorical text$/);
 
   const tomb = await handleMcpMessage(
-    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "drive_history", arguments: { path: "notes/hello.md", seq: 3 } } },
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "drive_read", arguments: { path: "notes/hello.md", version: 3 } } },
     opts,
   );
   assert.match(tomb.result.content[0].text, /Deleted tombstone/);
@@ -336,4 +338,113 @@ test("isTextLikeContentType distinguishes text/structured formats from binaries"
   assert.equal(isTextLikeContentType("image/png"), false);
   assert.equal(isTextLikeContentType("application/pdf"), false);
   assert.equal(isTextLikeContentType("application/octet-stream"), false);
+});
+
+test("drive_read windows long files with offset/limit and points at the next offset", async () => {
+  const content = Array.from({ length: 2500 }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
+  const backend = makeMockBackend({
+    getFile: async () => ({
+      ok: true,
+      data: {
+        path: "long.md",
+        content,
+        hash: "0".repeat(64),
+        size: content.length,
+        seq: 7,
+        deleted: false,
+        storage: "inline",
+        content_type: "text/markdown; charset=utf-8",
+        updated_at: "2026-01-01T00:00:00.000Z",
+        updated_by: "agent-rw",
+      },
+    }),
+  });
+  const call = async (args) =>
+    (
+      await handleMcpMessage(
+        { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "drive_read", arguments: { path: "long.md", ...args } } },
+        { principal: RO_PRINCIPAL, backend, serverVersion: 1 },
+      )
+    ).result.content[0].text;
+
+  const first = await call({});
+  assert.match(first, /Lines: 1-2000 of 2500/);
+  assert.match(first, /\[500 more lines; continue with offset=2001\]$/);
+
+  const window = await call({ offset: 10, limit: 3 });
+  assert.match(window, /Lines: 10-12 of 2500\n\n {4}10\tline 10\n {4}11\tline 11\n {4}12\tline 12\n/);
+
+  const past = await call({ offset: 9999 });
+  assert.match(past, /past the end; the file has 2500 lines/);
+});
+
+test("drive_sh forwards the command and formats stdout, stderr and exit code", async () => {
+  let seen;
+  const backend = makeMockBackend({
+    shell: async ({ command }) => {
+      seen = command;
+      return { ok: true, data: { stdout: "", stderr: "grep: x: No such file or directory\n", exit_code: 2, truncated: false } };
+    },
+  });
+  const res = await handleMcpMessage(
+    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "drive_sh", arguments: { command: "grep foo x" } } },
+    { principal: RO_PRINCIPAL, backend, serverVersion: 1 },
+  );
+  assert.equal(seen, "grep foo x");
+  assert.equal(res.result.isError, undefined);
+  assert.equal(res.result.content[0].text, "[stderr]\ngrep: x: No such file or directory\n[exit code 2]");
+
+  for (const bad of [{}, { command: "" }, { command: "   " }, { command: 5 }]) {
+    const r = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "drive_sh", arguments: bad } },
+      { principal: RO_PRINCIPAL, backend, serverVersion: 1 },
+    );
+    assert.equal(r.result.isError, true, JSON.stringify(bad));
+  }
+});
+
+test("drive_edit validates edits and passes them to the backend", async () => {
+  let seen;
+  const backend = makeMockBackend({
+    patchFile: async (opts) => {
+      seen = opts;
+      return { ok: true, data: { path: opts.path, seq: 6, hash: "0".repeat(64), size: 1 } };
+    },
+  });
+  const opts = { principal: RW_PRINCIPAL, backend, serverVersion: 1 };
+  const ok = await handleMcpMessage(
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "drive_edit",
+        arguments: {
+          path: "a.md",
+          base_seq: 4,
+          edits: [
+            { old_str: "a", new_str: "b" },
+            { old_str: "x", new_str: "", replace_all: true },
+          ],
+        },
+      },
+    },
+    opts,
+  );
+  assert.equal(ok.result.isError, undefined);
+  assert.deepEqual(seen.edits, [
+    { oldStr: "a", newStr: "b" },
+    { oldStr: "x", newStr: "", replaceAll: true },
+  ]);
+  assert.equal(seen.baseSeq, 4);
+  assert.equal(seen.actor, "agent-rw");
+
+  for (const edits of [undefined, [], "x", [{ old_str: "", new_str: "y" }], [{ old_str: "a" }], [{ old_str: "a", new_str: "b", replace_all: "yes" }]]) {
+    const r = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "drive_edit", arguments: { path: "a.md", edits } } },
+      opts,
+    );
+    assert.equal(r.result.isError, true, JSON.stringify(edits));
+    assert.match(r.result.content[0].text, /invalid_arguments/);
+  }
 });

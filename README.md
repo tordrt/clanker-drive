@@ -32,6 +32,7 @@ Ephemeral / CLI boxes:                Cloudflare Worker
 ├── worker/src/
 │   ├── index.ts                 # Worker: auth, routing, /mcp, /install, /install.ps1, /bin/* (ASSETS), /skill, /v1/ws, cron
 │   ├── mcp.ts                   # Stateless Streamable HTTP MCP (JSON-RPC 2.0) server & tool dispatch
+│   ├── shell.ts                 # Read-only shell emulator behind the drive_sh MCP tool (runs inside the DO)
 │   ├── drive-do.ts              # ClankerDriveDO: SQLite schema, CRUD, FTS5, WS Hibernation notify, retention
 │   ├── paths.ts                 # NFC normalization, cross-OS path safety, FTS5 query quoting
 │   ├── auth.ts                  # Constant-time bearer auth + tokenHash revocation check
@@ -190,9 +191,21 @@ For agents without shell/CLI access (or clients that prefer MCP), the Worker exp
 }
 ```
 
-- **Read tools (`ro` & `rw` tokens):** `drive_list`, `drive_search`, `drive_read`, `drive_history`, `drive_health`
-- **Write tools (`rw` tokens only; omitted from `tools/list` for `ro` tokens):** `drive_write`, `drive_patch`, `drive_delete`, `drive_move`, `drive_restore`
-- `drive_read` returns `seq` alongside the file content so agents can pass `base_seq` to `drive_write` / `drive_patch` / `drive_delete` / `drive_move` for optimistic concurrency.
+Seven tools, two of them read-only:
+
+| Tool | Scope | What it does |
+|---|---|---|
+| `drive_sh` | ro | Read-only shell over the drive: `ls`, `tree`, `cat`, `head`, `tail`, `grep` (recursive into folders), `rg`, `find`, `wc`, `sort`, `uniq`, `cut`, `tr`, `sed` (no `-i`), `xargs`, `echo`, `printf`, plus `search QUERY` (ranked FTS5 with snippets), `stat PATH` (seq, size, author), `history PATH` (versions) and `df` (usage and limits). Pipes, `&&`, `\|\|`, `;`, quotes, globs (`*`, `**`, `?`, `{a,b}`), `2>/dev/null`, `2>&1`, `< file` and `cd DIR &&` work. |
+| `drive_read` | ro | Line-numbered read with `offset` / `limit` (2000 lines per call); `version` reads an earlier version from `history`. The header carries the file's `seq`. |
+| `drive_write` | rw | Create a file or replace its whole content. |
+| `drive_edit` | rw | Exact string replacement: a list of `{old_str, new_str, replace_all?}` edits applied in order, all-or-nothing. |
+| `drive_move` | rw | Atomic rename or move (case-only renames included). |
+| `drive_delete` | rw | Delete a file; earlier versions stay recoverable. |
+| `drive_restore` | rw | Restore or undelete a version listed by `history`. |
+
+- `ro` tokens see only `drive_sh` and `drive_read` in `tools/list`.
+- Pass the `seq` from `drive_read` (or `stat`) as `base_seq` to `drive_write` / `drive_edit` / `drive_delete` / `drive_move` so a concurrent change from another agent or machine fails with a conflict instead of being overwritten.
+- `drive_sh` runs inside the Durable Object against SQLite (and R2 for text up to 2 MiB). Nothing it runs can change the drive: redirection to files, `rm`/`mv`/`tee`, `sed -i`, `find -delete`, variables, `$(...)`, subshells and background jobs are rejected with a pointer to the right write tool. Each call has limits: about 60,000 characters of output, 16 MiB of file reads, 10 seconds and 2,000 command invocations.
 
 ## API
 
@@ -212,7 +225,7 @@ All routes require `Authorization: Bearer <token>`; authenticated responses carr
 | `PUT /v1/file/raw?path=` | rw | Streaming upload to R2 (`Content-Length` + `X-Clanker-Drive-SHA256`, `<= 95 MiB`) |
 | `POST /v1/file/commit` | rw | 0-byte dedup commit when R2 blob already exists |
 | `POST /v1/uploads/init`, `/:id/parts`, `/:id/complete`, `/:id/abort` | rw | Direct-to-R2 Single Presigned PUT & parallel resumable Multipart uploads (`> 95 MiB`, up to 50 GiB+) |
-| `PATCH /v1/file` | rw | Unique string replace `{path, old_str, new_str, base_seq?}` (inline text) |
+| `PATCH /v1/file` | rw | Unique string replace `{path, old_str, new_str, base_seq?}`, or several at once with `edits: [{old_str, new_str, replace_all?}]` applied all-or-nothing (inline text) |
 | `POST /v1/restore` | rw | Server-side restore `{path, seq}` (inline or R2) |
 | `DELETE /v1/file?path=&base_seq=&force=` | rw | Soft-delete (tombstone) |
 | `POST /v1/move` | rw | Atomic rename `{from, to, base_seq?}` (metadata-only for R2) |

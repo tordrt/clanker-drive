@@ -1,6 +1,6 @@
 import type { Env } from "./env.d.ts";
 import { authenticate, parseTokens, sha256Hex, type Principal } from "./auth.ts";
-import { ClankerDriveDO, type DoResult, type FileRecord, type UploadSession } from "./drive-do.ts";
+import { ClankerDriveDO, type DoResult, type FileRecord, type PatchEdit, type UploadSession } from "./drive-do.ts";
 import { handleMcpPayload, isTextLikeContentType, SUPPORTED_PROTOCOL_VERSIONS, type McpBackend } from "./mcp.ts";
 import {
   DEFAULT_BINARY_CONTENT_TYPE,
@@ -502,8 +502,8 @@ function createMcpBackend(
   fireAfterMutation: (kind: string, path: string, seq?: number) => void,
 ): McpBackend {
   return {
-    listFiles: (opts) => stub.listFiles({ ...opts, pathPrefixes: principal.pathPrefixes }),
-    search: (opts) => stub.search({ ...opts, pathPrefixes: principal.pathPrefixes }),
+    shell: (opts) =>
+      stub.shell({ command: opts.command, pathPrefixes: principal.pathPrefixes, maxFileBytes: principal.maxFileBytes }),
     getFile: async (opts) => {
       const denied = checkPathScopeDoResult(opts.path, principal.pathPrefixes);
       if (denied) return denied;
@@ -530,7 +530,6 @@ function createMcpBackend(
       if (denied) return denied;
       return stub.history(opts);
     },
-    health: () => stub.health({ maxFileBytes: principal.maxFileBytes }),
     putFile: async (opts) => {
       const denied = checkPathScopeDoResult(opts.path, principal.pathPrefixes);
       if (denied) return denied;
@@ -2353,10 +2352,21 @@ export function createDriveHandler<E extends Env = Env>(
         if (!baseSeq.ok) {
           return eResp(400, "invalid_base_seq", "base_seq must be a non-negative integer");
         }
+        let edits: PatchEdit[] | undefined;
+        if (body.edits !== undefined) {
+          if (!Array.isArray(body.edits)) {
+            return eResp(400, "invalid_patch", "edits must be an array of {old_str, new_str, replace_all?}");
+          }
+          edits = (body.edits as unknown[]).map((e) => {
+            const o = (e ?? {}) as Record<string, unknown>;
+            return { oldStr: o.old_str as string, newStr: o.new_str as string, replaceAll: o.replace_all as boolean | undefined };
+          });
+        }
         const res = await stub.patchFile({
           path: body.path as string,
           oldStr: body.old_str as string,
           newStr: body.new_str as string,
+          edits,
           baseSeq: baseSeq.value,
           actor: principalActor(principal),
           maxFileBytes: principal.maxFileBytes,
