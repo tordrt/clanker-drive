@@ -92,15 +92,138 @@ func hasCustomServicePaths(goos string, getenv func(string) string) bool {
 	return differs("XDG_CONFIG_HOME", ".config") || differs("XDG_STATE_HOME", filepath.Join(".local", "state"))
 }
 
+// lingerDecision is what to do about systemd lingering, which decides whether a
+// systemd --user service keeps running after logout and starts at boot.
+type lingerDecision int
+
+const (
+	lingerNotApplicable lingerDecision = iota // not Linux, or lingering state unknown
+	lingerAlreadyOn
+	lingerLeaveOff // desktop session: the service runs while the user is logged in, which is enough
+	lingerTryEnable
+)
+
+type lingerInput struct {
+	Linux    bool
+	Known    bool // lingering state could be read
+	Enabled  bool
+	Headless bool // SSH session without a graphical desktop
+}
+
+// decideLinger enables lingering only on headless Linux sessions, where without it
+// the freshly installed service stops at logout and does not come back after a reboot.
+func decideLinger(in lingerInput) lingerDecision {
+	switch {
+	case !in.Linux || !in.Known:
+		return lingerNotApplicable
+	case in.Enabled:
+		return lingerAlreadyOn
+	case in.Headless:
+		return lingerTryEnable
+	default:
+		return lingerLeaveOff
+	}
+}
+
+// isHeadlessSession reports a session with no graphical desktop: any SSH session
+// (X11 forwarding included; pam_systemd reports those as "tty"), or one without
+// DISPLAY/WAYLAND_DISPLAY and a non-graphical session type, such as a console,
+// 'sudo -iu', or a runner started outside SSH. Desktop terminals always carry
+// DISPLAY or WAYLAND_DISPLAY, so they are never treated as headless.
+func isHeadlessSession(getenv func(string) string) bool {
+	if getenv("SSH_CONNECTION") != "" || getenv("SSH_TTY") != "" {
+		switch strings.ToLower(getenv("XDG_SESSION_TYPE")) {
+		case "x11", "wayland", "mir":
+			return false
+		}
+		return true
+	}
+	switch strings.ToLower(getenv("XDG_SESSION_TYPE")) {
+	case "x11", "wayland", "mir":
+		return false
+	}
+	return getenv("DISPLAY") == "" && getenv("WAYLAND_DISPLAY") == ""
+}
+
+func currentLingerInput() lingerInput {
+	enabled, known := daemon.LingerStatus()
+	return lingerInput{
+		Linux:    runtime.GOOS == "linux",
+		Known:    known,
+		Enabled:  enabled,
+		Headless: isHeadlessSession(os.Getenv),
+	}
+}
+
+// Linger states reported as "linger" in --json output.
+const (
+	lingerStateOn           = "on"            // was already enabled
+	lingerStateEnabled      = "enabled"       // enabled just now
+	lingerStateOff          = "off"           // desktop session; left alone
+	lingerStateEnableFailed = "enable_failed" // headless, but loginctl refused (e.g. needs admin)
+)
+
+// ensureLinger applies decideLinger after a service install and returns the
+// resulting state ("" when not applicable) plus why enabling failed.
+func ensureLinger(in lingerInput, enable func() error) (string, error) {
+	switch decideLinger(in) {
+	case lingerAlreadyOn:
+		return lingerStateOn, nil
+	case lingerLeaveOff:
+		return lingerStateOff, nil
+	case lingerTryEnable:
+		if err := enable(); err != nil {
+			return lingerStateEnableFailed, err
+		}
+		return lingerStateEnabled, nil
+	default:
+		return "", nil
+	}
+}
+
+// printLingerNote explains a failed enable, with the command to run instead.
+func printLingerNote(w io.Writer, state string, err error) {
+	if state != lingerStateEnableFailed {
+		return
+	}
+	reason := ""
+	if err != nil {
+		reason = " (" + stripControlChars(firstLine(err.Error())) + ")"
+	}
+	fmt.Fprintf(w, "  Note: sync stops when you log out%s. Run '%s' (may need sudo) to keep it running and start it at boot.\n", reason, daemon.LingerEnableCmd)
+}
+
+// lingerStatusHint is the extra 'status' line for a headless Linux box whose
+// installed service will stop at logout; "" when there is nothing to say.
+func lingerStatusHint(in lingerInput, serviceInstalled bool) string {
+	if !serviceInstalled || decideLinger(in) != lingerTryEnable {
+		return ""
+	}
+	return fmt.Sprintf("  linger: off → sync stops when you log out; run '%s' to keep it running and start at boot", daemon.LingerEnableCmd)
+}
+
+// lingerJSON is the "linger" value in status --json: true/false on Linux, null elsewhere.
+func lingerJSON(in lingerInput) *bool {
+	if !in.Linux || !in.Known {
+		return nil
+	}
+	v := in.Enabled
+	return &v
+}
+
 // daemonOps is the side-effecting half of setupDaemon, swapped out in tests.
 type daemonOps struct {
-	install func(config.Config) (daemon.InstallResult, error)
-	refresh func(stateDir string) error // restart/reload an installed service or running daemon
+	install      func(config.Config) (daemon.InstallResult, error)
+	refresh      func(stateDir string) error // restart/reload an installed service or running daemon
+	linger       func() lingerInput
+	enableLinger func() error
 }
 
 var realDaemonOps = daemonOps{
-	install: daemon.Install,
-	refresh: daemon.ReloadIfRunning,
+	install:      daemon.Install,
+	refresh:      daemon.ReloadIfRunning,
+	linger:       currentLingerInput,
+	enableLinger: daemon.EnableLinger,
 }
 
 // restartDaemonOps fully restarts an installed service instead of SIGHUP-reloading
@@ -114,6 +237,8 @@ var restartDaemonOps = daemonOps{
 		}
 		return daemon.ReloadIfRunning(stateDir)
 	},
+	linger:       currentLingerInput,
+	enableLinger: daemon.EnableLinger,
 }
 
 // daemonSetupResult is reported as "daemon" in login/init --json output.
@@ -123,9 +248,11 @@ type daemonSetupResult struct {
 	Running   bool              `json:"running"`
 	Manager   string            `json:"manager,omitempty"`
 	PID       int               `json:"pid,omitempty"`
-	Hint      string            `json:"hint,omitempty"` // command to run when not set up automatically
+	Hint      string            `json:"hint,omitempty"`   // command to run when not set up automatically
+	Linger    string            `json:"linger,omitempty"` // Linux only: on | enabled | off | enable_failed
 	Error     string            `json:"error,omitempty"`
 	target    string
+	lingerErr error
 }
 
 type daemonSetupOptions struct {
@@ -190,6 +317,9 @@ func runDaemonSetup(cfg config.Config, action daemonSetupAction, ops daemonOps) 
 		if ir.Manager != "" {
 			res.Manager = ir.Manager
 		}
+		if ops.linger != nil && ops.enableLinger != nil {
+			res.Linger, res.lingerErr = ensureLinger(ops.linger(), ops.enableLinger)
+		}
 	case daemonSkippedNoDrives:
 		res.Manager = ""
 	default:
@@ -207,10 +337,12 @@ func printDaemonSetup(w io.Writer, res daemonSetupResult) {
 	}
 	switch res.Action {
 	case daemonInstalled:
-		fmt.Fprintf(w, "Background sync running (%s)%s\n", res.Manager, arrow)
-		if runtime.GOOS == "linux" && os.Getenv("SSH_CONNECTION") != "" {
-			fmt.Fprintln(w, "  Tip: on a headless server, run 'loginctl enable-linger $USER' so sync keeps running after you log out.")
+		manager := res.Manager
+		if res.Linger == lingerStateOn || res.Linger == lingerStateEnabled {
+			manager += ", starts at boot"
 		}
+		fmt.Fprintf(w, "Background sync running (%s)%s\n", manager, arrow)
+		printLingerNote(w, res.Linger, res.lingerErr)
 	case daemonRestarted:
 		if res.Error != "" {
 			fmt.Fprintf(w, "Background sync: could not restart %s service (%s); check 'clanker-drive daemon status'\n", res.Manager, stripControlChars(res.Error))

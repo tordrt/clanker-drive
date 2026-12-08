@@ -210,3 +210,133 @@ func TestRunDaemonSetupAlreadyRunningRefreshFailure(t *testing.T) {
 		t.Fatalf("expected restart note, got res=%+v out=%q", res, buf.String())
 	}
 }
+
+func TestDecideLinger(t *testing.T) {
+	cases := []struct {
+		name string
+		in   lingerInput
+		want lingerDecision
+	}{
+		{"not linux", lingerInput{Known: true, Headless: true}, lingerNotApplicable},
+		{"state unknown", lingerInput{Linux: true, Headless: true}, lingerNotApplicable},
+		{"already on", lingerInput{Linux: true, Known: true, Enabled: true, Headless: true}, lingerAlreadyOn},
+		{"already on desktop", lingerInput{Linux: true, Known: true, Enabled: true}, lingerAlreadyOn},
+		{"desktop left alone", lingerInput{Linux: true, Known: true}, lingerLeaveOff},
+		{"headless enables", lingerInput{Linux: true, Known: true, Headless: true}, lingerTryEnable},
+	}
+	for _, tc := range cases {
+		if got := decideLinger(tc.in); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestIsHeadlessSession(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	cases := []struct {
+		name string
+		vars map[string]string
+		want bool
+	}{
+		{"local desktop", map[string]string{"XDG_SESSION_TYPE": "wayland", "WAYLAND_DISPLAY": "wayland-0"}, false},
+		{"desktop terminal with only DISPLAY", map[string]string{"DISPLAY": ":0"}, false},
+		{"desktop terminal with only WAYLAND_DISPLAY", map[string]string{"WAYLAND_DISPLAY": "wayland-0"}, false},
+		{"local console", map[string]string{"XDG_SESSION_TYPE": "tty"}, true},
+		{"sudo -iu / runner with no session vars", nil, true},
+		{"ssh", map[string]string{"SSH_CONNECTION": "1.2.3.4 5 6.7.8.9 22", "XDG_SESSION_TYPE": "tty"}, true},
+		{"ssh without session type", map[string]string{"SSH_TTY": "/dev/pts/0"}, true},
+		{"ssh with X forwarding", map[string]string{"SSH_CONNECTION": "x", "DISPLAY": "localhost:10.0", "XDG_SESSION_TYPE": "tty"}, true},
+		{"desktop terminal that inherited SSH vars", map[string]string{"SSH_CONNECTION": "x", "XDG_SESSION_TYPE": "x11"}, false},
+	}
+	for _, tc := range cases {
+		if got := isHeadlessSession(env(tc.vars)); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestInstallReportsLinger(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	headless := lingerInput{Linux: true, Known: true, Headless: true}
+	cases := []struct {
+		name      string
+		in        lingerInput
+		enableErr error
+		wantState string
+		wantCalls int
+		wantLine  string
+		wantNote  bool
+	}{
+		{"headless enables", headless, nil, lingerStateEnabled, 1, "Background sync running (systemd, starts at boot) → /srv/cd\n", false},
+		{"headless refused", headless, errors.New("Access denied"), lingerStateEnableFailed, 1, "Background sync running (systemd) → /srv/cd\n", true},
+		{"already on", lingerInput{Linux: true, Known: true, Enabled: true, Headless: true}, nil, lingerStateOn, 0, "Background sync running (systemd, starts at boot) → /srv/cd\n", false},
+		{"desktop untouched", lingerInput{Linux: true, Known: true}, nil, lingerStateOff, 0, "Background sync running (systemd) → /srv/cd\n", false},
+		{"not linux", lingerInput{}, nil, "", 0, "Background sync running (systemd) → /srv/cd\n", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			ops := daemonOps{
+				install: func(config.Config) (daemon.InstallResult, error) {
+					return daemon.InstallResult{Manager: "systemd"}, nil
+				},
+				linger:       func() lingerInput { return tc.in },
+				enableLinger: func() error { calls++; return tc.enableErr },
+			}
+			res := runDaemonSetup(config.Config{StateDir: t.TempDir()}, daemonInstalled, ops)
+			res.target = "/srv/cd"
+			if res.Linger != tc.wantState || calls != tc.wantCalls {
+				t.Fatalf("linger=%q calls=%d, want %q/%d", res.Linger, calls, tc.wantState, tc.wantCalls)
+			}
+			var buf bytes.Buffer
+			printDaemonSetup(&buf, res)
+			out := buf.String()
+			if !strings.HasPrefix(out, tc.wantLine) {
+				t.Fatalf("got %q, want prefix %q", out, tc.wantLine)
+			}
+			hasNote := strings.Contains(out, "loginctl enable-linger $USER")
+			if hasNote != tc.wantNote {
+				t.Fatalf("note=%v, want %v: %q", hasNote, tc.wantNote, out)
+			}
+			if tc.wantNote && !strings.Contains(out, "Access denied") {
+				t.Fatalf("note should carry the loginctl error: %q", out)
+			}
+		})
+	}
+}
+
+func TestLingerNotTouchedWithoutFreshInstall(t *testing.T) {
+	for _, action := range []daemonSetupAction{daemonRestarted, daemonSkippedInteractive, daemonSkippedFlag} {
+		calls := 0
+		ops := daemonOps{
+			refresh:      func(string) error { return nil },
+			linger:       func() lingerInput { return lingerInput{Linux: true, Known: true, Headless: true} },
+			enableLinger: func() error { calls++; return nil },
+		}
+		if res := runDaemonSetup(config.Config{StateDir: t.TempDir()}, action, ops); calls != 0 || res.Linger != "" {
+			t.Errorf("%s: enableLinger calls=%d linger=%q", action, calls, res.Linger)
+		}
+	}
+}
+
+func TestLingerStatusHintAndJSON(t *testing.T) {
+	off := lingerInput{Linux: true, Known: true, Headless: true}
+	if h := lingerStatusHint(off, true); !strings.Contains(h, "linger: off") || !strings.Contains(h, "loginctl enable-linger $USER") {
+		t.Errorf("headless, off, installed: %q", h)
+	}
+	if h := lingerStatusHint(off, false); h != "" {
+		t.Errorf("no service: %q", h)
+	}
+	if h := lingerStatusHint(lingerInput{Linux: true, Known: true}, true); h != "" {
+		t.Errorf("desktop: %q", h)
+	}
+	if h := lingerStatusHint(lingerInput{Linux: true, Known: true, Enabled: true, Headless: true}, true); h != "" {
+		t.Errorf("already on: %q", h)
+	}
+	if v := lingerJSON(lingerInput{}); v != nil {
+		t.Errorf("non-linux json: %v", *v)
+	}
+	if v := lingerJSON(lingerInput{Linux: true, Known: true, Enabled: true}); v == nil || !*v {
+		t.Errorf("linux json: %v", v)
+	}
+}

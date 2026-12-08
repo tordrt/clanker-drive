@@ -1079,6 +1079,12 @@ func cmdDaemon(ctx context.Context, cfg config.Config, args []string, globalJSON
 		if err := daemon.InstallService(cfg); err != nil {
 			die(err)
 		}
+		switch state, err := ensureLinger(currentLingerInput(), daemon.EnableLinger); state {
+		case lingerStateEnabled:
+			fmt.Println("Enabled lingering: sync keeps running after you log out and starts at boot.")
+		case lingerStateEnableFailed:
+			printLingerNote(os.Stdout, state, err)
+		}
 	case "uninstall":
 		if err := daemon.UninstallService(); err != nil {
 			die(err)
@@ -1090,11 +1096,15 @@ func cmdDaemon(ctx context.Context, cfg config.Config, args []string, globalJSON
 			printJSON(map[string]any{
 				"installed": daemon.ServiceInstalled(),
 				"running":   running,
+				"linger":    lingerJSON(currentLingerInput()),
 				"status":    st,
 			})
 			return
 		}
 		fmt.Printf("Service installed: %v\n", daemon.ServiceInstalled())
+		if h := lingerStatusHint(currentLingerInput(), daemon.ServiceInstalled()); h != "" {
+			fmt.Println(strings.TrimSpace(h))
+		}
 		if !ok {
 			fmt.Println("Daemon status:     never started")
 			return
@@ -1234,6 +1244,7 @@ func cmdStatusMulti(ctx context.Context, cfg config.Config, driveSelector string
 			"version":          version,
 			"root_dir":         cfg.EffectiveRootDir(),
 			"daemon_installed": daemon.ServiceInstalled(),
+			"daemon_linger":    lingerJSON(currentLingerInput()),
 			"daemon_running":   running,
 			"daemon_status":    st,
 			"drives":           outMounts,
@@ -1243,6 +1254,9 @@ func cmdStatusMulti(ctx context.Context, cfg config.Config, driveSelector string
 
 	fmt.Printf("clanker-drive v%s | root: %s | %d mounted drive(s)\n", version, cfg.EffectiveRootDir(), len(outMounts))
 	fmt.Println(daemonStatusLine(running, st, daemon.ServiceInstalled(), len(cfg.EffectiveMounts()) > 0))
+	if h := lingerStatusHint(currentLingerInput(), daemon.ServiceInstalled()); h != "" {
+		fmt.Println(h)
+	}
 	for _, ms := range outMounts {
 		scope := ms.Scope
 		if scope == "" {
@@ -1329,6 +1343,7 @@ func cmdStatusSingle(ctx context.Context, cfg config.Config, daemonStateDir stri
 			"local_seq":        m.LastSeq,
 			"tracked_files":    len(m.Files),
 			"daemon_installed": daemon.ServiceInstalled(),
+			"daemon_linger":    lingerJSON(currentLingerInput()),
 			"daemon_running":   running,
 			"daemon_status":    st,
 			"conflicts":        conflicts,
@@ -1352,6 +1367,9 @@ func cmdStatusSingle(ctx context.Context, cfg config.Config, daemonStateDir stri
 			stripControlChars(cfg.Drives[0].DisplayName()))
 	}
 	fmt.Println(daemonStatusLine(running, st, daemon.ServiceInstalled(), len(cfg.EffectiveMounts()) > 0))
+	if h := lingerStatusHint(currentLingerInput(), daemon.ServiceInstalled()); h != "" {
+		fmt.Println(h)
+	}
 	if unpushedRO > 0 {
 		fmt.Printf("read-only: %d local edit(s) not pushed to server\n", unpushedRO)
 	}

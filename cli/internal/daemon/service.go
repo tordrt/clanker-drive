@@ -102,7 +102,6 @@ func InstallService(cfg config.Config) error {
 		fmt.Printf("Installed and started launchd agent (%s)\nLogs: %s\n", res.Path, res.LogFile)
 	case "linux":
 		fmt.Printf("Installed and started systemd user service (%s)\nLogs: %s\n", res.Path, res.LogFile)
-		fmt.Println("Tip: on headless Linux servers, run 'loginctl enable-linger $USER' so the daemon stays running after logout.")
 	case "windows":
 		fmt.Printf("Installed and started Windows scheduled task (%s)\nLogs: %s\n", res.Path, res.LogFile)
 	}
