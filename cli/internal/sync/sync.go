@@ -433,9 +433,10 @@ func pruneEmptyParentsRoot(root *os.Root, normRel string) {
 		if err != nil {
 			break
 		}
+		// ReadDir(n > 0) reports an empty directory as io.EOF, not as a nil error.
 		entries, readErr := f.ReadDir(1)
 		_ = f.Close()
-		if readErr != nil || len(entries) > 0 {
+		if (readErr != nil && !errors.Is(readErr, io.EOF)) || len(entries) > 0 {
 			break
 		}
 		if err := root.Remove(dir); err != nil {

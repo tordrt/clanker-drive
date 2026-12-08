@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -2034,5 +2035,55 @@ func TestCountUnpushedLocalEditsEdgeCases(t *testing.T) {
 	}
 	if _, err := os.Stat(missingDir); !os.IsNotExist(err) {
 		t.Fatalf("CountUnpushedLocalEdits must not recreate missing SyncDir, stat err=%v", err)
+	}
+}
+
+func TestRemoteDeletePrunesEmptyParentFolders(t *testing.T) {
+	ms, srv := newMockServer()
+	defer srv.Close()
+
+	dir := t.TempDir()
+	eng, err := NewEngine(client.New(srv.URL, "test-token"), dir, t.TempDir(), "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	files := []string{"proj/a.md", "proj/sub/b.md", "proj/sub/deep/c.md", "keep/x.md", "keep/sub/y.md"}
+	for _, p := range files {
+		full := filepath.Join(dir, filepath.FromSlash(p))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(p+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := eng.SyncAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Another device deletes the whole proj/ tree and keep/sub/y.md.
+	ms.mu.Lock()
+	for _, p := range []string{"proj/a.md", "proj/sub/b.md", "proj/sub/deep/c.md", "keep/sub/y.md"} {
+		ms.seq++
+		ms.files[p] = client.FileRecord{FileMeta: client.FileMeta{Path: p, Seq: ms.seq, Deleted: true}}
+	}
+	ms.mu.Unlock()
+
+	sum, err := eng.SyncAll(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Deleted != 4 {
+		t.Fatalf("expected 4 local deletions, got %+v", sum)
+	}
+	for _, gone := range []string{"proj", "keep/sub"} {
+		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(gone))); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected empty folder %s to be pruned, stat err=%v", gone, err)
+		}
+	}
+	// A folder that still holds a file must survive.
+	if _, err := os.Stat(filepath.Join(dir, "keep", "x.md")); err != nil {
+		t.Fatalf("keep/x.md should remain: %v", err)
 	}
 }
