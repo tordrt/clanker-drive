@@ -20,7 +20,7 @@ export { ApiError } from "./api/types.ts";
 export { createHttpDriveApi, type DriveHealth, type HttpDriveApi, type HttpDriveApiOptions } from "./api/http.ts";
 export { DriveUiProvider, useDriveHrefs, useDriveUi, type DriveUiConfig } from "./api/context.tsx";
 
-export { default as BrowserPage } from "./pages/Browser.tsx";
+export { default as BrowserPage, type BrowserPageProps } from "./pages/Browser.tsx";
 export { default as FilePage } from "./pages/File.tsx";
 export { default as ActivityPage } from "./pages/Activity.tsx";
 

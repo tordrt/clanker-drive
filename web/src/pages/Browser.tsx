@@ -38,7 +38,20 @@ export function listDir(files: FileMeta[], dir: string): Entry[] {
   return [...folderEntries, ...out];
 }
 
-export default function BrowserPage({ emptyHint }: { emptyHint?: ReactNode }) {
+export interface BrowserPageProps {
+  /** Shown when the drive has no files yet. */
+  emptyHint?: ReactNode;
+  /** Above the title, such as a link back to a list of drives. */
+  back?: ReactNode;
+  /** Extra header buttons, before Activity. */
+  actions?: ReactNode;
+  /** Replaces the default "N files · size" summary under the title ("updated …" is still appended). */
+  details?: ReactNode;
+  /** Rendered under the header: notices, dialogs. */
+  children?: ReactNode;
+}
+
+export default function BrowserPage({ emptyHint, back, actions, details, children }: BrowserPageProps) {
   const { api, basePath, driveName } = useDriveUi();
   const hrefs = useDriveHrefs();
   const [params, setParams] = useSearchParams();
@@ -75,24 +88,38 @@ export default function BrowserPage({ emptyHint }: { emptyHint?: ReactNode }) {
 
   return (
     <Page>
-      <PageHeader
-        title={driveName}
-        actions={
-          api.activity && (
-            <Link to={hrefs.activity()} className={buttonClass("secondary")}>
-              <Activity className="w-4 h-4" />
-              Activity
-            </Link>
-          )
-        }
-      >
-        {filesQuery.data && (
-          <>
-            {files.length} {files.length === 1 ? "file" : "files"} · {formatBytes(totalBytes)}
-            {lastUpdate > 0 && <> · updated {timeAgo(lastUpdate).toLowerCase()}</>}
-          </>
-        )}
-      </PageHeader>
+      <div className="space-y-1.5">
+        {back}
+        <PageHeader
+          title={driveName}
+          actions={
+            (actions || api.activity) && (
+              <>
+                {actions}
+                {api.activity && (
+                  <Link to={hrefs.activity()} className={buttonClass("secondary")}>
+                    <Activity className="w-4 h-4" />
+                    Activity
+                  </Link>
+                )}
+              </>
+            )
+          }
+        >
+          {(details || filesQuery.data) && (
+            <>
+              {details ?? (
+                <>
+                  {files.length} {files.length === 1 ? "file" : "files"} · {formatBytes(totalBytes)}
+                </>
+              )}
+              {lastUpdate > 0 && <> · updated {timeAgo(lastUpdate).toLowerCase()}</>}
+            </>
+          )}
+        </PageHeader>
+      </div>
+
+      {children}
 
       <form
         role="search"
