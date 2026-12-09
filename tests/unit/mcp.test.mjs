@@ -367,15 +367,49 @@ test("drive_read windows long files with offset/limit and points at the next off
       )
     ).result.content[0].text;
 
-  const first = await call({});
-  assert.match(first, /Lines: 1-2000 of 2500/);
-  assert.match(first, /\[500 more lines; continue with offset=2001\]$/);
+  // Short lines: no line cap, the whole 2,500-line file fits in one call.
+  const whole = await call({});
+  assert.match(whole, /Lines: 1-2500 of 2500/);
+  assert.doesNotMatch(whole, /continue with offset/);
+
+  // An explicit limit above the old 2,000-line cap is honored.
+  assert.match(await call({ limit: 2200 }), /Lines: 1-2200 of 2500\n[\s\S]*\[300 more lines; continue with offset=2201\]$/);
 
   const window = await call({ offset: 10, limit: 3 });
   assert.match(window, /Lines: 10-12 of 2500\n\n {4}10\tline 10\n {4}11\tline 11\n {4}12\tline 12\n/);
 
   const past = await call({ offset: 9999 });
   assert.match(past, /past the end; the file has 2500 lines/);
+});
+
+test("drive_read stops at the character budget, not a line count", async () => {
+  const line = "x".repeat(992); // with the 7-character number prefix and newline, 1,000 characters per line
+  const content = Array.from({ length: 300 }, () => line).join("\n") + "\n";
+  const backend = makeMockBackend({
+    getFile: async () => ({
+      ok: true,
+      data: {
+        path: "wide.md",
+        content,
+        hash: "0".repeat(64),
+        size: content.length,
+        seq: 7,
+        deleted: false,
+        storage: "inline",
+        content_type: "text/markdown; charset=utf-8",
+        updated_at: "2026-01-01T00:00:00.000Z",
+        updated_by: "agent-rw",
+      },
+    }),
+  });
+  const text = (
+    await handleMcpMessage(
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "drive_read", arguments: { path: "wide.md" } } },
+      { principal: RO_PRINCIPAL, backend, serverVersion: 1 },
+    )
+  ).result.content[0].text;
+  assert.match(text, /Lines: 1-100 of 300/);
+  assert.match(text, /\[200 more lines; continue with offset=101\]$/);
 });
 
 test("drive_sh forwards the command and formats stdout, stderr and exit code", async () => {

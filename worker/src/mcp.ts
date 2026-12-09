@@ -15,8 +15,9 @@ export const DEFAULT_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
 const MAX_R2_TEXT_READ_BYTES = 2 * 1024 * 1024; // 2 MiB max inline text read from R2
 export const MAX_BATCH_SIZE = 20;
 const MAX_BATCH_R2_TEXT_BYTES = 4 * 1024 * 1024; // 4 MiB cumulative R2 text reads per batch
-const MAX_READ_LINES = 2000; // default and max lines per drive_read
-const MAX_READ_CHARS = 100_000; // drive_read stops before exceeding this many characters
+// drive_read returns whole lines until this many characters (~25k tokens), the size MCP clients such as Claude Code
+// accept from one tool call by default. There is no line cap: short-line files come back in one call.
+const MAX_READ_CHARS = 100_000;
 
 export interface McpToolAnnotations {
   title?: string;
@@ -76,14 +77,14 @@ const TOOL_DEFS: readonly InternalToolDef[] = [
     scope: "ro",
     description:
       "Read a text file with line numbers (each line is `<number><TAB><text>`; strip the prefix before quoting text in drive_edit). " +
-      "Reads up to 2000 lines; use offset/limit for long files. The header shows the file's seq: pass it as base_seq to write tools to detect concurrent changes. " +
+      "Returns the whole file when it fits in about 100,000 characters; otherwise as many lines as fit, ending with the offset to continue from. Use offset/limit for a narrower window. The header shows the file's seq: pass it as base_seq to write tools to detect concurrent changes. " +
       "Pass version (a seq from `history PATH` in drive_sh) to read an earlier version.",
     inputSchema: {
       type: "object",
       properties: {
         path: { type: "string", description: "Relative file path in the drive (e.g. 'notes/todo.md')." },
         offset: { type: "integer", minimum: 1, description: "First line to return, counted from 1 (default 1)." },
-        limit: { type: "integer", minimum: 1, maximum: MAX_READ_LINES, description: `Maximum lines to return (default and max ${MAX_READ_LINES}).` },
+        limit: { type: "integer", minimum: 1, description: "Maximum lines to return (default: as many as fit in about 100,000 characters)." },
         version: { type: "integer", minimum: 1, description: "Optional historical version seq to read instead of the live file." },
       },
       required: ["path"],
@@ -357,7 +358,7 @@ async function formatFileRecordForRead(
   if (start > total) {
     return `${header}\nLines: none (offset ${start} is past the end; the file has ${total} line${total === 1 ? "" : "s"})`;
   }
-  const maxLines = Math.min(MAX_READ_LINES, window.limit ?? MAX_READ_LINES);
+  const maxLines = window.limit ?? Infinity;
   const out: string[] = [];
   let chars = 0;
   let end = start - 1;

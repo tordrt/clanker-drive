@@ -265,7 +265,7 @@ Seven tools, two of them read-only:
 | Tool | Scope | What it does |
 |---|---|---|
 | `drive_sh` | ro | Read-only shell over the drive: `ls`, `tree`, `cat`, `head`, `tail`, `grep` (recursive into folders), `rg`, `find`, `wc`, `sort`, `uniq`, `cut`, `tr`, `sed` (no `-i`), `xargs`, `echo`, `printf`, plus `search QUERY` (ranked FTS5 with snippets), `stat PATH` (seq, size, author), `history PATH` (versions) and `df` (usage and limits). Pipes, `&&`, `\|\|`, `;`, quotes, globs (`*`, `**`, `?`, `{a,b}`), `2>/dev/null`, `2>&1`, `< file` and `cd DIR &&` work. |
-| `drive_read` | ro | Line-numbered read with `offset` / `limit` (2000 lines per call); `version` reads an earlier version from `history`. The header carries the file's `seq`. |
+| `drive_read` | ro | Line-numbered read: the whole file when it fits in about 100,000 characters (the size MCP clients accept from one call), otherwise as many lines as fit plus the `offset` to continue from; `offset` / `limit` narrow it; `version` reads an earlier version from `history`. The header carries the file's `seq`. |
 | `drive_write` | rw | Create a file or replace its whole content. |
 | `drive_edit` | rw | Exact string replacement: a list of `{old_str, new_str, replace_all?}` edits applied in order, all-or-nothing. |
 | `drive_move` | rw | Atomic rename or move (case-only renames included). |
