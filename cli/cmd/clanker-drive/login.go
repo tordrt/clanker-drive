@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -100,21 +101,35 @@ func openBrowser(rawURL string) error {
 func cmdLogin(ctx context.Context, cfg config.Config, args []string, globalJSON bool) {
 	flagArgs, _, subJSON := splitArgs(
 		args,
-		map[string]bool{"url": true, "dir": true, "root-dir": true, "device": true, "drive": true},
-		map[string]bool{"no-browser": true, "reset-state": true, "no-daemon": true},
+		map[string]bool{"url": true, "dir": true, "root-dir": true, "device": true, "drive": true, "existing": true},
+		map[string]bool{"no-browser": true, "reset-state": true, "no-daemon": true, "yes": true, "y": true, "rollback-legacy": true},
 		false,
 	)
 	jsonOut := globalJSON || subJSON
 	fs := flag.NewFlagSet("login", flag.ExitOnError)
 	urlFlag := fs.String("url", defaultCloudURL, "clanker-drive cloud API URL")
 	dirFlag := fs.String("dir", cfg.Dir, "Local sync directory (legacy single-drive mode)")
-	rootDirFlag := fs.String("root-dir", "", "Root directory for multi-drive mounts (default: ~/clanker-drive)")
+	rootDirFlag := fs.String("root-dir", "", "Root directory for drives other than the home drive (default: ~/clanker-drives)")
 	deviceFlag := fs.String("device", cfg.Device, "Device name")
 	driveFlag := fs.String("drive", "", "Optional target drive slug")
 	noBrowser := fs.Bool("no-browser", false, "Do not attempt to open a browser automatically")
 	resetState := fs.Bool("reset-state", false, "Allow switching to a different drive by clearing local sync manifest")
 	noDaemon := fs.Bool("no-daemon", false, "Do not install the background sync service")
+	existingFlag := fs.String("existing", "", "What to do when the home folder differs from the cloud drive: merge, cloud, or separate")
+	yesFlag := fs.Bool("yes", false, "Confirm uploading the home folder to an empty cloud drive")
+	fs.BoolVar(yesFlag, "y", false, "Shorthand for --yes")
+	rollbackLegacy := fs.Bool("rollback-legacy", false, "Restore the archived self-hosted config and sync state")
 	_ = fs.Parse(flagArgs)
+
+	if *rollbackLegacy {
+		cmdRollbackLegacy(cfg, jsonOut)
+		return
+	}
+	existing, err := parseExistingFlag(*existingFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(2)
+	}
 
 	baseURL := strings.TrimRight(strings.TrimSpace(*urlFlag), "/")
 	if baseURL == "" {
@@ -127,9 +142,33 @@ func cmdLogin(ctx context.Context, cfg config.Config, args []string, globalJSON 
 		die(err)
 	}
 
+	// Home-drive layout (personal drive at ~/clanker-drive, others under ~/clanker-drives) for
+	// every new cloud login; existing multi-drive configs keep their layout.
+	if cfg.URL == "" && !cfg.IsMultiDrive() && strings.TrimSpace(*dirFlag) != "" {
+		cfg.Dir = config.ExpandHome(strings.TrimSpace(*dirFlag)) // --dir picks the home folder on a fresh login
+	}
+	homeRootDir := config.ExpandHome(strings.TrimSpace(*rootDirFlag))
+	if homeRootDir == "" {
+		homeRootDir = cfg.RootDir
+	}
+	if homeRootDir == "" {
+		homeRootDir = config.DefaultCloudRootDir()
+	}
+	homeLayout := homeLayoutApplies(cfg, homeRootDir, *driveFlag, *resetState)
+	// A legacy config on the cloud's own origin (old drive-scoped cloud login) is not a self-hosted
+	// server: no final sync or moved note there; the --reset-state guard below still applies.
+	legacySwitch := homeLayout && cfg.URL != "" && strings.TrimRight(cfg.URL, "/") != baseURL && !config.SameOrigin(cfg.URL, baseURL)
+
 	// Pre-flight drive-switch guard before starting browser OAuth when the target server URL already differs (legacy single-drive mode).
 	manifestPath := filepath.Join(cfg.StateDir, "manifest.json")
-	if !cfg.IsMultiDrive() && cfg.URL != "" && strings.TrimRight(cfg.URL, "/") != baseURL {
+	var legacy *legacyPrep
+	if legacySwitch {
+		progress := io.Writer(os.Stdout)
+		if jsonOut {
+			progress = os.Stderr
+		}
+		legacy = prepareLegacySwitch(ctx, cfg, progress)
+	} else if !cfg.IsMultiDrive() && cfg.URL != "" && strings.TrimRight(cfg.URL, "/") != baseURL {
 		if _, statErr := os.Stat(manifestPath); statErr == nil && !*resetState {
 			die(fmt.Errorf("existing sync state at %s belongs to a different drive (%s); re-run with --reset-state to clear local sync state", manifestPath, cfg.URL))
 		}
@@ -223,6 +262,24 @@ func cmdLogin(ctx context.Context, cfg config.Config, args []string, globalJSON 
 		}
 		if err := validateCloudURL(baseURL, apiURL, "api_url"); err != nil {
 			die(err)
+		}
+
+		if homeLayout {
+			runHomeLogin(ctx, homeLoginParams{
+				cfg:         cfg,
+				tokenResp:   tokenResp,
+				apiURL:      apiURL,
+				rootDir:     homeRootDir,
+				deviceName:  deviceName,
+				existing:    existing,
+				yes:         *yesFlag,
+				jsonOut:     jsonOut,
+				interactive: !jsonOut && isInteractiveStdin(),
+				legacy:      legacy,
+				noDaemon:    *noDaemon,
+				now:         time.Now(),
+			})
+			return
 		}
 
 		rootDir := strings.TrimSpace(*rootDirFlag)
@@ -411,6 +468,12 @@ func cmdLogin(ctx context.Context, cfg config.Config, args []string, globalJSON 
 		fmt.Println("  Tip: run 'clanker-drive drives ls' to see owned & shared drives, and 'clanker-drive drives mount <slug>' to sync more.")
 		printDaemonSetup(os.Stdout, daemonRes)
 		return
+	}
+
+	// A drive-scoped token keeps the classic single-drive flow below; undo the legacy freeze
+	// (restart the stopped service, release the lock) so it behaves exactly as before.
+	if legacy != nil {
+		runDieHooks()
 	}
 
 	driveURL := strings.TrimRight(strings.TrimSpace(tokenResp.DriveURL), "/")

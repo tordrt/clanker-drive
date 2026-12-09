@@ -391,6 +391,55 @@ func StopIfInstalled(stateDir string) error {
 	}
 }
 
+// StopService stops the installed background service, if any, and reports whether it was
+// stopped. Unlike StopIfInstalled it also stops launchd/systemd services, so a caller can
+// change the config or move the synced folder without the daemon racing it. Callers must
+// bring it back with StartService.
+func StopService(stateDir string) (bool, error) {
+	if !ServiceInstalled() {
+		return false, nil
+	}
+	var err error
+	switch runtime.GOOS {
+	case "darwin":
+		uid := strconv.Itoa(os.Getuid())
+		err = exec.Command("launchctl", "bootout", "gui/"+uid+"/"+launchdLabel).Run()
+	case "linux":
+		err = exec.Command("systemctl", "--user", "stop", systemdUnit).Run()
+	case "windows":
+		err = exec.Command("schtasks", "/End", "/TN", windowsTaskName).Run()
+	default:
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	waitDaemonExit(stateDir, 10*time.Second)
+	return true, nil
+}
+
+// StartService starts the installed background service again after StopService.
+func StartService(stateDir string) error {
+	if !ServiceInstalled() {
+		return nil
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		uid := strconv.Itoa(os.Getuid())
+		if err := exec.Command("launchctl", "bootstrap", "gui/"+uid, launchdPlistPath()).Run(); err != nil {
+			// Already loaded: fall back to a restart.
+			return exec.Command("launchctl", "kickstart", "-k", "gui/"+uid+"/"+launchdLabel).Run()
+		}
+		return nil
+	case "linux":
+		return exec.Command("systemctl", "--user", "start", systemdUnit).Run()
+	case "windows":
+		return exec.Command("schtasks", "/Run", "/TN", windowsTaskName).Run()
+	default:
+		return nil
+	}
+}
+
 func RestartIfInstalled(stateDir string) error {
 	if !ServiceInstalled() {
 		return nil

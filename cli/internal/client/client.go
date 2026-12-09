@@ -281,6 +281,16 @@ type WhoamiResponse struct {
 	Scope        string   `json:"scope"`
 	PathPrefixes []string `json:"path_prefixes,omitempty"`
 	ExpiresAt    string   `json:"expires_at,omitempty"`
+	// Quota is reported by Clanker Drive Cloud on drive-scoped whoami (absent on self-hosted servers).
+	Quota *DriveQuota `json:"quota,omitempty"`
+}
+
+// DriveQuota describes pooled plan storage as seen from one drive (approximate; the server enforces the exact cap).
+type DriveQuota struct {
+	MaxStorageBytes int64 `json:"max_storage_bytes"`
+	UsedBytes       int64 `json:"used_bytes"`
+	AvailableBytes  int64 `json:"available_bytes"`
+	MaxFileBytes    int64 `json:"max_file_bytes"`
 }
 
 // ValidateBaseURL enforces HTTPS for non-loopback hosts unless CLANKER_DRIVE_ALLOW_INSECURE_HTTP=1.

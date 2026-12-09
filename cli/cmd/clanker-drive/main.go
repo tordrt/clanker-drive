@@ -40,10 +40,12 @@ func writeUsage(w io.Writer) {
 	fmt.Fprint(w, `clanker-drive — live-synced drive for AI agents (text + arbitrary files)
 
 Sync & daemon:
-  clanker-drive login [--url URL] [--root-dir ~/clanker-drive] [--device NAME] [--drive SLUG] [--no-daemon]
+  clanker-drive login [--url URL] [--root-dir ~/clanker-drives] [--device NAME] [--existing merge|cloud|separate] [--yes] [--no-daemon]
+  clanker-drive login --rollback-legacy             Undo a switch from a self-hosted drive to the cloud
   clanker-drive logout                               Revoke token and clear local credentials
   clanker-drive whoami [--drive SLUG]                Show authenticated user, drive, and token scope
   clanker-drive drives [ls|mount|unmount|pause|resume] List, mount, unmount, or pause drives
+  clanker-drive where [--drive SLUG]                 Print a mounted drive's local folder (default: home drive)
   clanker-drive init [--url URL] [--token TOKEN] [--dir ~/clanker-drive] [--device NAME] [--no-daemon]
   clanker-drive sync [--drive SLUG]                  One-shot sync (all mounted drives, or one drive)
   clanker-drive daemon [--log-file FILE]             Run foreground live sync daemon
@@ -87,7 +89,7 @@ func usage() {
 
 var commandValueFlags = map[string]map[string]bool{
 	"init":      {"url": true, "token": true, "dir": true, "device": true},
-	"login":     {"url": true, "dir": true, "root-dir": true, "device": true, "drive": true},
+	"login":     {"url": true, "dir": true, "root-dir": true, "device": true, "drive": true, "existing": true},
 	"drives":    {"dir": true, "url": true, "token": true},
 	"daemon":    {"log-file": true},
 	"conflicts": {"keep": true, "canonical": true, "drive": true},
@@ -102,6 +104,7 @@ var commandValueFlags = map[string]map[string]bool{
 	"sync":      {"drive": true},
 	"status":    {"drive": true},
 	"whoami":    {"drive": true},
+	"where":     {"drive": true},
 	"ls":        {"drive": true},
 	"tree":      {"drive": true},
 	"rm":        {"drive": true},
@@ -133,23 +136,49 @@ func wantsHelp(cmd string, args []string) bool {
 func commandHelp(cmd string) (string, bool) {
 	switch cmd {
 	case "login":
-		return `Usage: clanker-drive login [--url URL] [--root-dir ~/clanker-drive] [--device NAME] [--drive SLUG] [--no-browser] [--reset-state] [--no-daemon] [--json]
+		return `Usage: clanker-drive login [--url URL] [--root-dir ~/clanker-drives] [--device NAME] [--drive SLUG]
+                           [--existing merge|cloud|separate] [--yes] [--no-browser] [--reset-state] [--no-daemon] [--json]
+       clanker-drive login --rollback-legacy [--json]
 
 Sign in to Clanker Drive Cloud (or a compatible OAuth Device Flow server) using
 an account-scoped device token, auto-mount your default drive, and start the
 background sync service (launchd / systemd --user / Scheduled Task).
 
+New logins mount your personal drive at ~/clanker-drive (the home drive) and
+other drives under ~/clanker-drives/<slug>/ (shared: ~/clanker-drives/shared/<slug>/).
+Existing multi-drive configs keep their layout.
+
+Moving from a self-hosted drive: on a device set up with 'clanker-drive init',
+login syncs with the old server one last time, compares ~/clanker-drive with
+your cloud drive, and makes that folder the cloud drive. It asks only when both
+sides have changes; nothing is deleted. The old sync state is archived in
+~/.local/state/clanker-drive/legacy/<date>/ (undo with --rollback-legacy).
+
 Flags:
-  --url URL        API base URL (default: https://api.clankerdrive.com)
-  --root-dir PATH  Root directory for multi-drive mounts (default: ~/clanker-drive)
-  --dir PATH       Local sync directory (legacy single-drive servers)
-  --device NAME    Device name for conflict files
-  --drive SLUG     Drive slug to bind (legacy single-drive servers)
-  --no-browser     Do not automatically open the verification URL
-  --reset-state    Clear existing local manifest state before switching drives
-  --no-daemon      Do not install the background sync service (installed by default
-                   in an interactive terminal; skipped with --json, without a TTY, or
-                   when CI is set — run 'clanker-drive daemon install' later)
+  --url URL          API base URL (default: https://api.clankerdrive.com)
+  --root-dir PATH    Root for drives other than the home drive (default: ~/clanker-drives)
+  --dir PATH         Home folder for the personal drive on a first login (default: ~/clanker-drive)
+  --device NAME      Device name for conflict files
+  --drive SLUG       Drive slug to bind
+  --existing CHOICE  When the home folder and the cloud drive both have changes:
+                     merge (upload + download, keep both versions of differing files),
+                     cloud (move the folder to <dir>.before-cloud-<date>, then download), or
+                     separate (leave the folder; mount the cloud drive under --root-dir)
+  --yes, -y          Confirm uploading the home folder to an empty cloud drive
+  --rollback-legacy  Restore the archived self-hosted config and sync state
+  --no-browser       Do not automatically open the verification URL
+  --reset-state      Clear existing local manifest state before switching drives
+                     (skips the comparison and the home-drive layout)
+  --json             Output JSON (never prompts; exits 1 with counts when a choice is needed)
+`, true
+	case "where":
+		return `Usage: clanker-drive where [--drive <slug|id>] [--json]
+
+Print the local folder a drive is synced to. Without --drive, prints the home
+drive (or the drive selected by the current directory / default drive).
+
+Flags:
+  --drive SLUG|ID  Target a specific mounted drive
   --json           Output JSON
 `, true
 	case "logout":
@@ -180,8 +209,11 @@ Flags:
   clanker-drive drives resume <slug|id> [--json]
 
 List, mount, unmount, pause, or resume owned and shared drives for multi-drive sync.
-Owned drives mount under ~/clanker-drive/<slug>/; shared drives mount under
-~/clanker-drive/shared/<slug>/ (auto-disambiguated on slug collisions).
+Owned drives mount under <root_dir>/<slug>/ and shared drives under
+<root_dir>/shared/<slug>/ (auto-disambiguated on slug collisions). root_dir is
+~/clanker-drives for new logins (~/clanker-drive for older configs); your
+personal drive stays at ~/clanker-drive. Run 'clanker-drive where --drive <slug>'
+to print a drive's folder.
 
 Flags:
   --all            Mount all available drives from Clanker Drive Cloud
@@ -551,7 +583,25 @@ func printJSON(v any) {
 	_ = enc.Encode(v)
 }
 
+// dieHooks run (in reverse order) before die/exitWith terminate the process, e.g. to restart a
+// daemon service that login stopped while switching drives.
+var dieHooks []func()
+
+func runDieHooks() {
+	hooks := dieHooks
+	dieHooks = nil
+	for i := len(hooks) - 1; i >= 0; i-- {
+		hooks[i]()
+	}
+}
+
+func exitWith(code int) {
+	runDieHooks()
+	os.Exit(code)
+}
+
 func die(err error) {
+	runDieHooks()
 	var apiErr *client.APIError
 	if errors.As(err, &apiErr) && apiErr.Status == 409 {
 		fmt.Fprintf(os.Stderr, "conflict: %s\n", apiErr.Message)
@@ -785,6 +835,8 @@ func main() {
 	case "whoami":
 		m, api := requireDrive(cfg, globalDrive)
 		cmdWhoami(ctx, scopedDriveConfig(cfg, m), api, rest, globalJSON)
+	case "where":
+		cmdWhere(cfg, globalDrive, rest, globalJSON)
 	case "init":
 		cmdInit(cfg, rest, globalJSON)
 	case "sync":
@@ -967,8 +1019,28 @@ func syncSingleMount(ctx context.Context, cfg config.Config, m config.DriveMount
 		}
 		hCancel()
 	}
+	engine.AfterLock = legacySwitchGuard(cfg)
 	sum, err := engine.SyncAllLocked(ctx)
 	return sum, api, err
+}
+
+// legacySwitchGuard stops a command that loaded a self-hosted config and then waited for
+// sync.lock while `login` switched this device to the cloud: once it gets the lock the old
+// manifest is archived, and a pass would pull the old server into the switched folder.
+func legacySwitchGuard(cfg config.Config) func() error {
+	if cfg.IsMultiDrive() || cfg.URL == "" {
+		return nil
+	}
+	return func() error {
+		cur, err := config.Load()
+		if err != nil {
+			return fmt.Errorf("re-check config after waiting for the sync lock: %w", err)
+		}
+		if cur.IsMultiDrive() || strings.TrimRight(cur.URL, "/") != strings.TrimRight(cfg.URL, "/") {
+			return errors.New("this device was switched to another drive while the command waited for the sync lock; run it again")
+		}
+		return nil
+	}
 }
 
 func cmdSyncMulti(ctx context.Context, cfg config.Config, driveSelector string, jsonOut bool) {
@@ -1164,6 +1236,32 @@ func cmdDaemon(ctx context.Context, cfg config.Config, args []string, globalJSON
 	}
 }
 
+// planLimitSkipCounts counts skipped files the server refused for plan limits.
+func planLimitSkipCounts(skipped map[string]string) (storageFull, tooLarge int) {
+	for _, reason := range skipped {
+		switch {
+		case kbsync.IsStorageFullSkip(reason):
+			storageFull++
+		case kbsync.IsPlanFileLimitSkip(reason):
+			tooLarge++
+		}
+	}
+	return storageFull, tooLarge
+}
+
+// planLimitSkipLines renders the status summary for plan-limit skips.
+func planLimitSkipLines(skipped map[string]string) []string {
+	full, tooLarge := planLimitSkipCounts(skipped)
+	var lines []string
+	if full > 0 {
+		lines = append(lines, fmt.Sprintf("%d %s not uploaded: storage full (upgrade or free space)", full, plural(full, "file", "files")))
+	}
+	if tooLarge > 0 {
+		lines = append(lines, fmt.Sprintf("%d %s not uploaded: larger than your plan's file size limit", tooLarge, plural(tooLarge, "file", "files")))
+	}
+	return lines
+}
+
 func cmdStatusMulti(ctx context.Context, cfg config.Config, driveSelector string, jsonOut bool) {
 	if driveSelector != "" {
 		m, _ := requireDrive(cfg, driveSelector)
@@ -1280,6 +1378,11 @@ func cmdStatusMulti(ctx context.Context, cfg config.Config, driveSelector string
 		if ms.DaemonDrive != nil && ms.DaemonDrive.LastError != "" {
 			fmt.Printf("    error: %s\n", stripControlChars(ms.DaemonDrive.LastError))
 		}
+		if ms.DaemonDrive != nil {
+			for _, line := range planLimitSkipLines(ms.DaemonDrive.SkippedFiles) {
+				fmt.Printf("    %s\n", line)
+			}
+		}
 		for _, c := range ms.Conflicts {
 			fmt.Printf("    conflict: %s\n", stripControlChars(c))
 		}
@@ -1328,6 +1431,12 @@ func cmdStatusSingle(ctx context.Context, cfg config.Config, daemonStateDir stri
 	}
 
 	paused := len(cfg.Drives) == 1 && cfg.Drives[0].Paused
+	movedToCloud := false
+	if !cfg.IsMultiDrive() && cfg.Dir != "" {
+		if info, err := os.Lstat(filepath.Join(cfg.Dir, movedNoteName)); err == nil && info.Mode().IsRegular() {
+			movedToCloud = true
+		}
+	}
 	unpushedRO := 0
 	isRO := (serverHealth != nil && strings.EqualFold(serverHealth.Scope, "ro")) ||
 		(len(cfg.Drives) == 1 && cfg.Drives[0].IsReadOnly())
@@ -1356,10 +1465,20 @@ func cmdStatusSingle(ctx context.Context, cfg config.Config, daemonStateDir stri
 		if unpushedRO > 0 {
 			out["unpushed_local_edits"] = unpushedRO
 		}
+		if movedToCloud {
+			out["moved_to_cloud"] = true
+		}
+		if full, tooLarge := planLimitSkipCounts(st.SkippedFiles); full+tooLarge > 0 {
+			out["not_uploaded_storage_full"] = full
+			out["not_uploaded_file_too_large"] = tooLarge
+		}
 		printJSON(out)
 		return
 	}
 
+	if movedToCloud {
+		fmt.Println("This drive moved to Clanker Drive Cloud. Run `clanker-drive login` to switch this device.")
+	}
 	fmt.Printf("clanker-drive v%s | dir: %s | local seq: %d (%d tracked files)\n",
 		version, cfg.Dir, m.LastSeq, len(m.Files))
 	if paused {
@@ -1396,6 +1515,11 @@ func cmdStatusSingle(ctx context.Context, cfg config.Config, daemonStateDir stri
 			fmt.Printf("  %s\n", c)
 		}
 		fmt.Println("  (run 'clanker-drive conflicts' to inspect or resolve)")
+	}
+	if hasStatus {
+		for _, line := range planLimitSkipLines(st.SkippedFiles) {
+			fmt.Println(line)
+		}
 	}
 	if hasStatus && len(st.SkippedFiles) > 0 {
 		fmt.Printf("skipped (%d):\n", len(st.SkippedFiles))

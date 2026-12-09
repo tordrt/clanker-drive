@@ -706,6 +706,11 @@ func (e *Engine) ResolveLocalConflictLocked(conflictPath string, opts ResolveOpt
 		return ResolveResult{}, err
 	}
 	defer lock.Close()
+	if e.AfterLock != nil {
+		if err := e.AfterLock(); err != nil {
+			return ResolveResult{}, err
+		}
+	}
 
 	m, err := LoadManifest(e.StateDir)
 	if err != nil {

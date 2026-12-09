@@ -55,6 +55,10 @@ type Engine struct {
 	// quotaFullAt is the smallest new-file size that hit 402 quota_exceeded during the current
 	// push pass (0 = none). Larger new files are skipped without another doomed upload.
 	quotaFullAt int64
+
+	// AfterLock, when set, runs once sync.lock is held and can refuse the locked operation,
+	// e.g. because the drive was switched while this process waited for the lock.
+	AfterLock func() error
 }
 
 // Skip-reason prefixes for files the server refused for plan limits. They are retried on the
@@ -703,6 +707,11 @@ func (e *Engine) SyncAllLocked(ctx context.Context) (Summary, error) {
 		return Summary{}, err
 	}
 	defer lock.Close()
+	if e.AfterLock != nil {
+		if err := e.AfterLock(); err != nil {
+			return Summary{}, err
+		}
+	}
 
 	m, err := LoadManifest(e.StateDir)
 	if err != nil {

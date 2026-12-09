@@ -102,6 +102,7 @@ type Config struct {
 	Dir              string       `json:"dir,omitempty"`
 	RootDir          string       `json:"root_dir,omitempty"`
 	DefaultDrive     string       `json:"default_drive,omitempty"`
+	HomeDrive        string       `json:"home_drive,omitempty"` // drive ID mounted at the home folder (~/clanker-drive)
 	Device           string       `json:"device,omitempty"`
 	MaxSyncFileBytes *int64       `json:"max_sync_file_bytes,omitempty"` // nil = default (256 MiB), 0 = unlimited
 	Cloud            *CloudAuth   `json:"cloud,omitempty"`
@@ -140,6 +141,25 @@ func (c Config) IsMultiDrive() bool {
 		return false
 	}
 	return len(c.Drives) > 0 || c.Cloud != nil
+}
+
+// EnvOverride reports whether CLANKER_DRIVE_URL and CLANKER_DRIVE_TOKEN env vars override the config file.
+func (c Config) EnvOverride() bool {
+	return c.envOverrideURLToken
+}
+
+// HomeMount returns the mount configured as the home drive (see HomeDrive), if any.
+func (c Config) HomeMount() (DriveMount, bool) {
+	id := strings.TrimSpace(c.HomeDrive)
+	if id == "" {
+		return DriveMount{}, false
+	}
+	for _, m := range c.EffectiveMounts() {
+		if m.ID == id {
+			return m, true
+		}
+	}
+	return DriveMount{}, false
 }
 
 // EffectiveRootDir returns the root directory for multi-drive mounts.
@@ -571,8 +591,21 @@ func DefaultSyncDir() string {
 	return filepath.Join(homeDir(), "clanker-drive")
 }
 
+// DefaultMultiDriveRootDir is the implicit root for configs without root_dir (kept as
+// ~/clanker-drive so existing multi-drive configs keep their layout).
 func DefaultMultiDriveRootDir() string {
 	return DefaultSyncDir()
+}
+
+// DefaultHomeDriveDir is where new cloud logins mount the personal (home) drive.
+func DefaultHomeDriveDir() string {
+	return DefaultSyncDir()
+}
+
+// DefaultCloudRootDir is the sibling root new cloud logins use for every drive other than
+// the home drive: owned drives at <root>/<slug>, shared ones at <root>/shared/<slug>.
+func DefaultCloudRootDir() string {
+	return filepath.Join(homeDir(), "clanker-drives")
 }
 
 func SkillDir() string {
@@ -737,6 +770,7 @@ func Save(cfg Config) error {
 		Dir:              cfg.Dir,
 		RootDir:          cfg.RootDir,
 		DefaultDrive:     strings.TrimSpace(cfg.DefaultDrive),
+		HomeDrive:        strings.TrimSpace(cfg.HomeDrive),
 		Device:           cfg.Device,
 		MaxSyncFileBytes: cfg.MaxSyncFileBytes,
 		Cloud:            cloudOut,

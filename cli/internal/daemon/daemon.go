@@ -372,6 +372,11 @@ func runDriveWorker(
 			return err
 		}
 		defer lock.Close()
+		// The worker may have been stopped (SIGHUP reload) while it waited for the lock, e.g. by
+		// `login` switching this drive to the cloud: don't run a pass on a mount that's gone.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		m, err := kbsync.LoadManifest(driveStateDir)
 		if err != nil {
 			return err

@@ -438,6 +438,7 @@ func cmdConflictsResolve(ctx context.Context, cfg config.Config, args []string, 
 		if err != nil {
 			die(err)
 		}
+		eng.AfterLock = legacySwitchGuard(cfg)
 		res, err = eng.ResolveLocalConflictLocked(conflictPath, opts)
 		if err != nil {
 			die(err)
@@ -449,6 +450,7 @@ func cmdConflictsResolve(ctx context.Context, cfg config.Config, args []string, 
 				die(err)
 			}
 			syncEng.ReadOnly = m.IsReadOnly()
+			syncEng.AfterLock = legacySwitchGuard(cfg)
 			if _, err := syncEng.SyncAllLocked(ctx); err != nil {
 				die(err)
 			}
