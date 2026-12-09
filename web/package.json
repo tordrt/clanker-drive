@@ -1,18 +1,33 @@
 {
   "name": "@clanker-drive/web",
-  "version": "0.1.0",
-  "private": true,
+  "version": "0.3.0",
   "license": "AGPL-3.0-only",
   "description": "clanker-drive web UI: shared browse/file/history/activity pages plus the self-hosted app served at /ui",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tordrt/clanker-drive.git",
+    "directory": "web"
+  },
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./theme.css": "./src/styles/theme.css"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./theme.css": "./dist/theme.css"
   },
+  "files": [
+    "dist"
+  ],
+  "sideEffects": [
+    "*.css"
+  ],
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "build:lib": "vite build -c vite.lib.config.ts && tsc -p tsconfig.lib.json && node scripts/finish-lib.mjs",
+    "prepack": "npm run build:lib"
   },
   "peerDependencies": {
     "@tanstack/react-query": "^5.76.1",

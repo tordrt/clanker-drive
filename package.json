@@ -3,11 +3,19 @@
   "version": "0.3.0",
   "license": "AGPL-3.0-only",
   "description": "clanker-drive: live-synced Markdown drive for AI agents (Cloudflare SQLite Durable Object + single Go daemon & CLI)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tordrt/clanker-drive.git"
+  },
   "type": "module",
   "exports": {
     "./worker": {
       "types": "./dist/worker/lib.d.ts",
       "default": "./dist/worker/lib.js"
+    },
+    "./auth": {
+      "types": "./dist/worker/auth/index.d.ts",
+      "default": "./dist/worker/auth/index.js"
     },
     "./paths": {
       "types": "./dist/worker/paths.d.ts",
@@ -20,7 +28,7 @@
   "scripts": {
     "build": "node scripts/build-release.mjs",
     "build:host": "node scripts/build-release.mjs --host-only",
-    "build:lib": "tsc -p tsconfig.lib.json",
+    "build:lib": "node scripts/build-lib.mjs",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.lib.json --noEmit && npm --workspace web run typecheck",
     "dev": "npm run build:host && wrangler dev",
     "deploy": "npm run build && wrangler deploy",
@@ -29,7 +37,9 @@
     "test:integration": "node --test --test-concurrency=1 tests/integration/*.test.mjs",
     "test": "npm run build:host && npm run typecheck && npm run test:go && node --test --test-concurrency=1 tests/unit/*.test.mjs tests/integration/*.test.mjs",
     "build:ui": "npm --workspace web run build",
-    "dev:ui": "npm --workspace web run dev"
+    "dev:ui": "npm --workspace web run dev",
+    "prepack": "npm run build:lib",
+    "check:packages": "node scripts/check-packages.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261203.1",

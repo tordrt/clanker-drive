@@ -76,7 +76,22 @@ The Worker serves a small web app at **`/ui`**: browse folders, full-text search
 - **CSP:** `/ui` responses carry `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'` (no inline scripts), so the app only talks to the Worker that serves it.
 - **Build:** `npm run build` / `npm run build:host` also build the UI into `dist/ui/` (`npm run build:ui` builds only the UI). `dist/` is the Static Assets root (`dist/bin/` + `dist/ui/`); `run_worker_first = true` keeps every asset behind the Worker's routing.
 - **Embedding `createDriveHandler`:** the UI is served only when your hooks set `serveUi: true` (`createSelfHostedHooks()` does). With `handleDistribution`, binaries are read from your assets binding at `/bin/<file>`, falling back to `/<file>` for assets laid out the old way.
-- **Reuse:** `web/src/index.ts` exports the pages (`BrowserPage`, `FilePage`, `ActivityPage`), `DriveUiProvider`, the `DriveApi` adapter interface and the core implementation `createHttpDriveApi`, so another host can mount the same pages over its own backend.
+- **Reuse:** `web/src/index.ts` exports the pages (`BrowserPage`, `FilePage`, `ActivityPage`), `DriveUiProvider`, the `DriveApi` adapter interface and the core implementation `createHttpDriveApi`, so another host can mount the same pages over its own backend. See [npm packages](#npm-packages).
+
+## npm packages
+
+Hosts that embed clanker-drive (such as Clanker Drive Cloud) install it from npm. Both packages are released together at the same version.
+
+- **`clanker-drive`**: `clanker-drive/worker` (`createDriveHandler`, `ClankerDriveDO`, `runDriveMaintenance`, `sha256Hex`, …), `clanker-drive/paths`, and `clanker-drive/auth`, the sign-in pieces a host shares with the self-hosted drive: the WebAuthn verifier, `clientIp` / `clientKey` / `isIpv6Key` / `ipDisplayPrefix`, and `LoginChallenges` (stateless HMAC passkey challenges over a `LoginChallengeKeyStore` you implement on your own storage). WebCrypto only.
+- **`@clanker-drive/web`**: the shared pages as built ES modules with type declarations. `react`, `react-dom`, `react-router-dom`, `@tanstack/react-query` and `lucide-react` are peer dependencies. Style it with Tailwind 4:
+
+  ```css
+  @import "tailwindcss";
+  @import "@clanker-drive/web/theme.css";
+  @source "../node_modules/@clanker-drive/web/dist";
+  ```
+
+`npm run check:packages` packs both, installs them into a throwaway host app and checks that it typechecks and builds.
 
 ## Signing in
 
@@ -113,7 +128,10 @@ npm run build:host   # build host Go binary + regenerate worker/src/bundle.ts
 npm run build        # cross-compile all 6 targets (darwin/linux/windows × arm64/amd64) + build the web UI
 npm run typecheck    # tsc --noEmit (Worker + web UI)
 npm test             # host build + typecheck + Go unit tests + Worker unit tests + 2-daemon wrangler dev E2E
+npm run check:packages  # pack the npm packages and build a host app against them (needs network)
 ```
+
+GitHub Actions runs `npm test` and `npm run check:packages` on every push to `main` and every pull request (`.github/workflows/ci.yml`).
 
 The integration test boots real `wrangler dev` (`workerd`) with Workers Static Assets and spawns **two live `clanker-drive daemon` processes** on separate folders, verifying live WS-notified sync, CLI→daemon sync, offline `.conflict-*` files, offline delete tombstones, concurrent `clanker-drive sync`, cross-OS path invariants, and steady-state echo-loop suppression.
 
