@@ -533,7 +533,12 @@ func cmdLogin(ctx context.Context, cfg config.Config, args []string, globalJSON 
 		return
 	}
 
-	fmt.Printf("Logged in as %s\n", stripControlChars(tokenResp.UserEmail))
+	if tokenResp.UserEmail != "" {
+		fmt.Printf("Logged in as %s\n", stripControlChars(tokenResp.UserEmail))
+	} else {
+		// Self-hosted drives have no email accounts.
+		fmt.Printf("Logged in to %s\n", next.URL)
+	}
 	if tokenResp.DriveName != "" {
 		fmt.Printf("  drive:  %s (%s)\n", stripControlChars(tokenResp.DriveName), stripControlChars(tokenResp.DriveID))
 	}

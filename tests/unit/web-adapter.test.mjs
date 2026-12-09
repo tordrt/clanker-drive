@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHttpDriveApi } from "../../web/src/api/http.ts";
 import { ApiError } from "../../web/src/api/types.ts";
-import { resolveDriveUrl } from "../../web/src/app/session.ts";
+import { completeCode, createAuthApi, defaultPasskeyName } from "../../web/src/app/auth.ts";
 import { diffLines } from "../../web/src/lib/diff.ts";
 
 /** Fake fetch: routes by pathname to handlers, records every call. */
@@ -138,14 +138,40 @@ test("activity reads /v1/activity, passing before and limit", async () => {
   assert.equal(f.calls[1].url.searchParams.has("before"), false);
 });
 
-test("login drive URL must stay on the page's origin (CSP connect-src 'self')", () => {
-  const origin = "https://drive.example";
-  assert.deepEqual(resolveDriveUrl("", origin), { ok: true, baseUrl: "" });
-  assert.deepEqual(resolveDriveUrl("https://drive.example", origin), { ok: true, baseUrl: "" });
-  assert.deepEqual(resolveDriveUrl("https://drive.example/d/main/", origin), { ok: true, baseUrl: "/d/main" });
-  assert.deepEqual(resolveDriveUrl("/d/main", origin), { ok: true, baseUrl: "/d/main" });
-  assert.equal(resolveDriveUrl("https://evil.example", origin).ok, false);
-  assert.equal(resolveDriveUrl("http://[bad", origin).ok, false);
+test("cookie mode: no token means no Authorization header and same-origin credentials", async () => {
+  const f = fakeFetch({
+    "/v1/health": () => ({ scope: "rw", latest_seq: 0, live_files: 0, total_bytes: 0 }),
+    "/v1/restore": () => rec("a.md", 2),
+  });
+  const api = createHttpDriveApi({ fetch: f.fn });
+  assert.equal(await api.canWrite(), true);
+  await api.restore("a.md", 1);
+  for (const c of f.calls) {
+    assert.equal(c.headers.get("Authorization"), null);
+    assert.equal(c.credentials, "same-origin");
+  }
+});
+
+test("auth client: same-origin JSON calls, errors surface as ApiError", async () => {
+  const f = fakeFetch({
+    "/auth/state": () => ({ setup_needed: true, signed_in: false }),
+    "/auth/token": () => Response.json({ error: { code: "invalid_token", message: "nope" } }, { status: 401 }),
+    "/auth/device/lookup": (c) => ({ request: { user_code: c.url.searchParams.get("code") }, you: { ip: null, country: null } }),
+  });
+  const api = createAuthApi(f.fn);
+  assert.deepEqual(await api.state(), { setup_needed: true, signed_in: false });
+  await assert.rejects(api.tokenLogin("t"), (e) => e instanceof ApiError && e.status === 401 && e.message === "nope");
+  assert.equal(JSON.parse(f.calls[1].body).token, "t");
+  assert.equal(f.calls[1].method, "POST");
+  assert.equal((await api.deviceLookup("ABCD-EFGH")).request.user_code, "ABCD-EFGH");
+  assert.ok(f.calls.every((c) => c.credentials === "same-origin" && c.headers.get("Authorization") === null));
+});
+
+test("auth helpers: code entry, passkey names", () => {
+  assert.equal(completeCode("abcd efgh"), "ABCD-EFGH");
+  assert.equal(completeCode("ABCD-EFG"), null);
+  assert.equal(defaultPasskeyName("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)"), "Mac");
+  assert.equal(defaultPasskeyName("Mozilla/5.0 (X11; Linux x86_64)"), "Linux");
 });
 
 test("diffLines: LCS line diff", () => {

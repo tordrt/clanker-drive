@@ -1,4 +1,5 @@
-// DriveApi over clanker-drive core's bearer-token REST API (/v1/*, or /d/:driveId/v1/*).
+// DriveApi over clanker-drive core's REST API (/v1/*, or /d/:driveId/v1/*): a bearer token, or the
+// self-hosted /ui session cookie when no token is given.
 // Plain TS with no DOM-only imports so it can be unit-tested under Node.
 
 import {
@@ -14,7 +15,8 @@ import {
 export interface HttpDriveApiOptions {
   /** Origin (and optional path prefix) of the drive Worker. Empty string = same origin. */
   baseUrl?: string;
-  token: string;
+  /** Bearer token. Omit to ride on the same-origin session cookie (the self-hosted /ui app). */
+  token?: string;
   /** Address one drive explicitly via /d/:driveId (multi-drive deployments). */
   driveId?: string;
   /** Injected for tests; defaults to the global fetch. */
@@ -38,7 +40,7 @@ export interface HttpDriveApi extends DriveApi {
 export function createHttpDriveApi(opts: HttpDriveApiOptions): HttpDriveApi {
   const doFetch = opts.fetch ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
   const base = (opts.baseUrl ?? "").replace(/\/+$/, "") + (opts.driveId ? `/d/${encodeURIComponent(opts.driveId)}` : "");
-  const authHeader = `Bearer ${opts.token}`;
+  const authHeader = opts.token ? `Bearer ${opts.token}` : null;
   let healthPromise: Promise<DriveHealth> | null = null;
 
   function url(path: string, params: Record<string, string | number | undefined> = {}): string {
@@ -50,9 +52,11 @@ export function createHttpDriveApi(opts: HttpDriveApiOptions): HttpDriveApi {
 
   async function request(u: string, init: RequestInit = {}): Promise<Response> {
     const headers = new Headers(init.headers);
-    headers.set("Authorization", authHeader);
+    if (authHeader) headers.set("Authorization", authHeader);
     if (init.body) headers.set("Content-Type", "application/json");
-    const resp = await doFetch(u, { ...init, headers, credentials: "omit", cache: "no-store" });
+    // A bearer token never travels with cookies; cookie mode only ever sends them to this origin.
+    const credentials: RequestCredentials = authHeader ? "omit" : "same-origin";
+    const resp = await doFetch(u, { ...init, headers, credentials, cache: "no-store" });
     if (!resp.ok) {
       const data = (await resp.json().catch(() => ({}))) as { error?: { code?: string; message?: string } };
       throw new ApiError(resp.status, data.error?.code ?? "error", data.error?.message ?? `HTTP ${resp.status}`);

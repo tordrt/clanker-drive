@@ -14,7 +14,8 @@ export default defineConfig({
     assetsInlineLimit: 0,
   },
   server: {
-    // `npm run dev:ui`: hot-reload the UI against a local `npm run dev` Worker.
-    proxy: { "/v1": "http://127.0.0.1:8787", "/d": "http://127.0.0.1:8787" },
+    // `npm run dev:ui`: hot-reload the UI against a local `npm run dev` Worker. Open http://localhost:5173/ui
+    // (passkeys need a domain name, not 127.0.0.1); on loopback the Worker accepts the dev server's Origin.
+    proxy: Object.fromEntries(["/v1", "/d", "/auth", "/oauth"].map((p) => [p, "http://127.0.0.1:8787"])),
   },
 });

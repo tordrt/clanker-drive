@@ -38,6 +38,7 @@ Ephemeral / CLI boxes:                Cloudflare Worker
 │   ├── drive-do.ts              # ClankerDriveDO: SQLite schema, CRUD, FTS5, WS Hibernation notify, retention
 │   ├── paths.ts                 # NFC normalization, cross-OS path safety, FTS5 query quoting
 │   ├── auth.ts                  # Constant-time bearer auth + tokenHash revocation check
+│   ├── auth/                    # Web sign-in: passkeys (WebAuthn), sessions, device approval, CLI device flow
 │   ├── env.d.ts                 # Cloudflare bindings
 │   └── bundle.ts                # GENERATED
 ├── cli/                         # Static Go binary (CGO_ENABLED=0): coder/websocket + fsnotify + x/text + x/sys
@@ -64,18 +65,46 @@ clanker-drive sync
 clanker-drive daemon             # or `clanker-drive daemon install` for background service
 ```
 
-Open http://127.0.0.1:8787/ui and paste a token to browse the drive (see [Web UI](#web-ui)). For hot reload while working on the UI, run `npm run dev:ui` alongside `npm run dev` (Vite on :5173, proxying `/v1` to the Worker).
+Open http://127.0.0.1:8787/ui, paste the admin token once to set up, and add a passkey (see [Signing in](#signing-in)). For hot reload while working on the UI, run `npm run dev:ui` alongside `npm run dev` (Vite on :5173, proxying `/v1`, `/auth` and `/oauth` to the Worker; open http://localhost:5173/ui, since passkeys need a domain name rather than `127.0.0.1`).
 
 ## Web UI
 
 The Worker serves a small web app at **`/ui`**: browse folders, full-text search, view files (text is always rendered as text, never HTML; images load through an authenticated `fetch` + `blob:` URL), open a file's version history with a line diff against the current or previous version, restore a version, and an **Activity** view of the latest change to each file (path, token label, time).
 
-- **Login:** paste a token from `CLANKER_DRIVE_TOKENS`. It is kept in `sessionStorage` (this tab only) and sent as `Authorization: Bearer`; **Log out** clears it. A `ro` token gets a read-only view (no restore).
-- **Public, but data needs a token:** `/ui` and `/ui/*` are static files served without auth (any deep link returns `index.html`); every drive request goes to the bearer-authenticated `/v1/*` API. `/bin/*` stays behind auth.
-- **CSP:** `/ui` responses carry `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'` (no inline scripts). Because of `connect-src 'self'`, the app only talks to the Worker that serves it; the login's "Drive URL" accepts a same-origin path such as `/d/<drive-id>`.
+- **Sign-in:** passkeys and an HttpOnly session cookie; no token is kept in the browser. See [Signing in](#signing-in).
+- **Public, but data needs a session:** `/ui` and `/ui/*` are static files served without auth (any deep link returns `index.html`); every drive request goes to the authenticated `/v1/*` API. `/bin/*` stays behind bearer auth.
+- **CSP:** `/ui` responses carry `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'` (no inline scripts), so the app only talks to the Worker that serves it.
 - **Build:** `npm run build` / `npm run build:host` also build the UI into `dist/ui/` (`npm run build:ui` builds only the UI). `dist/` is the Static Assets root (`dist/bin/` + `dist/ui/`); `run_worker_first = true` keeps every asset behind the Worker's routing.
 - **Embedding `createDriveHandler`:** the UI is served only when your hooks set `serveUi: true` (`createSelfHostedHooks()` does). With `handleDistribution`, binaries are read from your assets binding at `/bin/<file>`, falling back to `/<file>` for assets laid out the old way.
 - **Reuse:** `web/src/index.ts` exports the pages (`BrowserPage`, `FilePage`, `ActivityPage`), `DriveUiProvider`, the `DriveApi` adapter interface and the core implementation `createHttpDriveApi`, so another host can mount the same pages over its own backend.
+
+## Signing in
+
+The web app and `clanker-drive login` sign in without anyone pasting or carrying bearer tokens around. There are no passwords or one-time codes: you sign in with a **passkey**, or by **approving the new device from one that's already signed in**. The admin token in `CLANKER_DRIVE_TOKENS` is the break-glass key.
+
+**First setup.** Open `https://<your-drive>/ui`. With no passkeys registered yet it asks for your name and a read-write token from `CLANKER_DRIVE_TOKENS` (paste it once; it's checked and dropped, never stored in the browser), then offers to add a passkey (Touch ID, Face ID, Windows Hello, a security key or a password manager). From then on, **Sign in with a passkey**.
+
+**Another browser.** On the new browser choose **Sign in from another device**. It shows a short code and a URL (`/ui/device`); open that on a signed-in device, check what's asking (browser or CLI, device name, OS, IP and country next to your own) and approve or deny. Codes expire after 10 minutes, work once, and starts, polls and approvals are rate limited.
+
+**The CLI.** `clanker-drive login --url https://<your-drive>` opens the same approval page (the RFC 8628 device flow at `/oauth/device/code` and `/oauth/device/token`, the same API the cloud uses) and saves a per-device token. Each CLI device shows up under **Settings → CLI devices**; revoking one cuts it off immediately, including its live-sync WebSocket. `clanker-drive logout` revokes its own token.
+
+**Settings** (`/ui/settings`) lists and removes passkeys, adds another, lists signed-in browsers and CLI devices so you can sign them out, and signs this browser out.
+
+**Recovery.** Lost every device? On the sign-in screen choose **Use the admin token** and paste a read-write token from `CLANKER_DRIVE_TOKENS`, then add a new passkey and remove the lost ones in Settings. **Every** read-write token in `CLANKER_DRIVE_TOKENS` works here, so treat `rw` env tokens as admin keys: give agents and scripts `ro` tokens or a `clanker-drive login` device token instead. Rotating the secret (`wrangler secret put CLANKER_DRIVE_TOKENS`) changes the break-glass key but doesn't sign out passkey sessions or CLI devices; after a leaked token, also check Settings and remove anything you don't recognize.
+
+**Env tokens still work.** Every `CLANKER_DRIVE_TOKENS` token keeps working as `Authorization: Bearer` for the CLI, daemon, MCP and scripts, exactly as before.
+
+How it's protected:
+
+- **Storage:** people, passkeys, sessions, pending approvals and CLI device tokens live in the main Durable Object's SQLite (created on first sign-in; no extra bindings). Session cookies, device codes and CLI tokens are stored only as SHA-256 hashes.
+- **Cookie:** `__Host-cd_session` (`HttpOnly; Secure; SameSite=Lax; Path=/`, 30 days; `cd_session` without `Secure` on `http://localhost`). It's accepted only on `/v1/*`, never on `/v1/ws`, `/mcp`, `/bin`, `/install` or `/skill`, which stay bearer-only, so another site can't drive the WebSocket or MCP with it. An `Authorization` header always wins over the cookie.
+- **CSRF:** cookie requests are refused when `Sec-Fetch-Site` says another site, and every write must carry an `Origin` equal to the drive's origin.
+- **Passkeys:** the RP ID and origin come from the request host; challenges are single use and expire after 5 minutes; user verification is required; a signature counter that goes backwards is refused.
+- **Custom domains:** behind a proxy or on a custom domain, set `CLANKER_DRIVE_ORIGIN` (e.g. `https://drive.example.com`) and optionally `CLANKER_DRIVE_RP_ID` (e.g. `example.com`, which must be the host or a parent domain) in `wrangler.toml`. Passkeys are bound to the RP ID, so pick it before registering any; requests to `localhost` ignore both.
+
+### Single sign-on with Cloudflare Access
+
+To put the drive behind your company's identity provider, add a [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/applications/configure-apps/self-hosted-public-app/) self-hosted application for your drive's hostname, protecting **only** the paths people open in a browser: `/ui` and `/auth`. Access then checks the person's IdP sign-in before the app loads, and passkeys or device approval still sign them in to the drive. Leave `/v1`, `/mcp`, `/oauth/device`, `/install`, `/skill` and `/bin` out of the application (or add a Bypass policy for them), because the CLI, daemon and agents authenticate with bearer tokens and can't complete an Access login. For machine access through Access, use [service tokens](https://developers.cloudflare.com/cloudflare-one/identity/service-tokens/) instead.
 
 ## Tests
 
@@ -120,7 +149,8 @@ npx wrangler secret put CLANKER_DRIVE_TOKENS
 # 4. Cross-compile all 6 Go binaries (macOS, Linux, Windows) and deploy atomically
 npm run deploy                           # = npm run build && wrangler deploy
 
-# 5. Install on each machine
+# 5. Open https://clanker-drive.<your-subdomain>.workers.dev/ui, paste a token from step 1 once, and add a passkey
+#    (see "Signing in"). Then on each machine, either install with a token:
 #    macOS / Linux:
 export CLANKER_DRIVE_URL=https://clanker-drive.<your-subdomain>.workers.dev
 export CLANKER_DRIVE_TOKEN=<token>
@@ -135,6 +165,8 @@ irm -Headers @{Authorization="Bearer $env:CLANKER_DRIVE_TOKEN"} "$env:CLANKER_DR
 clanker-drive daemon install             # sets up per-user Scheduled Task (ONLOGON)
 clanker-drive status
 ```
+
+Or install the binary once and run `clanker-drive login --url https://clanker-drive.<your-subdomain>.workers.dev`: it prints a code, opens the approval page in your browser, and saves a per-device token you can revoke from Settings.
 
 The installer detects your OS/arch, downloads `/bin/<os>-<arch>` (verified via `X-Clanker-Drive-SHA256`), and installs `clanker-drive` (`~/.local/bin/clanker-drive` or `%LOCALAPPDATA%\clanker-drive\bin\clanker-drive.exe`), skill files (`~/.agents/skills/clanker-drive/{SKILL.md,CLI.md,HYGIENE.md}`, plus a best-effort copy in `~/.claude/skills/clanker-drive/` (or `$CLAUDE_CONFIG_DIR/skills/clanker-drive/`) for Claude Code when that dir exists, unless `CLANKER_DRIVE_SKILL_DIR` is set; `clanker-drive upgrade` refreshes both), and `config.json` (`~/.config/clanker-drive/config.json` mode `0600` or `%APPDATA%\clanker-drive\config.json`). Overrides: `CLANKER_DRIVE_BIN_DIR`, `CLANKER_DRIVE_SKILL_DIR`, `CLANKER_DRIVE_DIR`, `XDG_CONFIG_HOME`.
 
@@ -246,11 +278,14 @@ Seven tools, two of them read-only:
 
 ## API
 
-All routes except the static web UI (`GET /ui`, `/ui/*`) require `Authorization: Bearer <token>`; authenticated responses carry `X-Clanker-Drive-Version: <int>`.
+All routes except the static web UI (`GET /ui`, `/ui/*`) and the sign-in routes require `Authorization: Bearer <token>` (an env token or a CLI device token); `/v1/*` (except `/v1/ws`) also accepts the web app's same-origin session cookie. Authenticated responses carry `X-Clanker-Drive-Version: <int>`.
 
 | Route | Scope | Notes |
 |---|---|---|
-| `GET /ui`, `/ui/*` | public | Static web UI (SPA fallback to `index.html`, strict CSP); its data calls use `/v1/*` with the user's token |
+| `GET /ui`, `/ui/*` | public | Static web UI (SPA fallback to `index.html`, strict CSP); its data calls use `/v1/*` with the session cookie |
+| `/auth/*` | session | Web sign-in: `GET /auth/state`, `POST /auth/token` (admin token → session), passkey `login/options|verify`, `/auth/passkeys`, `/auth/sessions`, `/auth/devices`, `/auth/device/start|poll|lookup|approve|deny`, `POST /auth/logout`. Same-origin only, `no-store` |
+| `POST /oauth/device/code`, `/oauth/device/token` | public | RFC 8628 device flow for `clanker-drive login`; returns a revocable `cdd_` device token |
+| `POST /v1/auth/logout` | device token | Revokes the calling CLI device token |
 | `POST /mcp` | ro/rw | Stateless Streamable HTTP MCP (JSON-RPC 2.0) endpoint (`ro` exposes read tools only) |
 | `GET /install`, `/install.ps1`, `/skill`, `/skill/manifest.json`, `/skill/:file`, `/bin/:target` | ro | Unix/Windows installers, skill files (`SKILL.md`, `CLI.md`, `HYGIENE.md`), static Go binaries (`X-Clanker-Drive-SHA256`) |
 | `GET /v1/ws` | ro/rw | Notify-only WebSocket Hibernation channel |
