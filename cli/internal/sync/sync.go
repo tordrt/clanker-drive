@@ -51,6 +51,54 @@ type Engine struct {
 	Manifest         Manifest
 	Skipped          map[string]string
 	Now              func() time.Time
+
+	// quotaFullAt is the smallest new-file size that hit 402 quota_exceeded during the current
+	// push pass (0 = none). Larger new files are skipped without another doomed upload.
+	quotaFullAt int64
+}
+
+// Skip-reason prefixes for files the server refused for plan limits. They are retried on the
+// next pass (space may have been freed or the plan upgraded).
+const (
+	SkipQuotaExceeded = "quota_exceeded"
+	SkipFileTooLarge  = "file_too_large"
+)
+
+// IsStorageFullSkip reports whether a Skipped reason means the drive's storage quota is full.
+func IsStorageFullSkip(reason string) bool {
+	return strings.HasPrefix(reason, SkipQuotaExceeded)
+}
+
+// IsPlanFileLimitSkip reports whether a Skipped reason means the server rejected the file as too large.
+func IsPlanFileLimitSkip(reason string) bool {
+	return strings.HasPrefix(reason, SkipFileTooLarge)
+}
+
+// skipPlanLimit records a per-file plan-limit refusal in Skipped (retried next pass) and
+// reports whether err was one. A quota refusal of an untracked file lowers quotaFullAt.
+func (e *Engine) skipPlanLimit(normPath string, size int64, tracked bool, err error) bool {
+	apiErr, ok := isPlanLimitError(err)
+	if !ok {
+		return false
+	}
+	e.Skipped[normPath] = apiErr.Code + ": " + apiErr.Message
+	if apiErr.Code == SkipQuotaExceeded && !tracked && (e.quotaFullAt == 0 || size < e.quotaFullAt) {
+		e.quotaFullAt = size
+	}
+	return true
+}
+
+// isPlanLimitError reports whether err is a per-file plan-limit refusal (402 quota_exceeded
+// or 413 file_too_large) that should skip just this file instead of aborting the push pass.
+func isPlanLimitError(err error) (*client.APIError, bool) {
+	var apiErr *client.APIError
+	if !errors.As(err, &apiErr) {
+		return nil, false
+	}
+	if (apiErr.Status == 402 && apiErr.Code == SkipQuotaExceeded) || (apiErr.Status == 413 && apiErr.Code == SkipFileTooLarge) {
+		return apiErr, true
+	}
+	return nil, false
 }
 
 func NewEngine(c *client.Client, syncDir, stateDir, device string) (*Engine, error) {
@@ -1657,6 +1705,7 @@ func (e *Engine) PushAll(ctx context.Context) (Summary, error) {
 		return Summary{LastSeq: e.Manifest.LastSeq}, nil
 	}
 	var sum Summary
+	e.quotaFullAt = 0
 	root, err := e.openRoot()
 	if err != nil {
 		return sum, err
@@ -1845,6 +1894,7 @@ func (e *Engine) PushPaths(ctx context.Context, relPaths []string) (Summary, err
 		return Summary{LastSeq: e.Manifest.LastSeq}, nil
 	}
 	var sum Summary
+	e.quotaFullAt = 0
 	root, err := e.openRoot()
 	if err != nil {
 		return sum, err
@@ -2291,11 +2341,20 @@ func (e *Engine) pushOneAttempt(ctx context.Context, root *os.Root, normPath, kn
 	if tracked {
 		baseSeq = entry.Seq
 	}
+	if !tracked && e.quotaFullAt > 0 && local.size >= e.quotaFullAt {
+		e.Skipped[normPath] = SkipQuotaExceeded + ": drive storage is full"
+		return nil
+	}
 	resp, skipped, err := e.uploadLocal(ctx, root, normPath, local, &baseSeq)
 	if skipped {
 		return nil
 	}
 	if err != nil {
+		// Plan limits (storage full / file too large) skip just this file so smaller files and
+		// edits later in the pass still upload. Retried next pass.
+		if e.skipPlanLimit(normPath, local.size, tracked, err) {
+			return nil
+		}
 		// Retry once on transient mid-write change or GC collision.
 		var apiErr *client.APIError
 		isTransient := errors.Is(err, errLocalChangedDuringUpload) ||
@@ -2321,6 +2380,9 @@ func (e *Engine) pushOneAttempt(ctx context.Context, root *os.Root, normPath, kn
 						return nil
 					}
 					if err2 != nil {
+						if e.skipPlanLimit(normPath, local.size, false, err2) {
+							return nil
+						}
 						return err2
 					}
 					e.Manifest.Files[normPath] = ManifestEntry{
@@ -2338,6 +2400,9 @@ func (e *Engine) pushOneAttempt(ctx context.Context, root *os.Root, normPath, kn
 				// Attempt automatic strict non-overlapping 3-way merge before falling back to .conflict-*.
 				resolved, latestRemote, mergeErr := e.tryPushMerge(ctx, root, normPath, local, entry, tracked, *apiErr.Current, sum)
 				if mergeErr != nil {
+					if e.skipPlanLimit(normPath, local.size, true, mergeErr) {
+						return nil
+					}
 					return mergeErr
 				}
 				if resolved {
@@ -2352,6 +2417,9 @@ func (e *Engine) pushOneAttempt(ctx context.Context, root *os.Root, normPath, kn
 						return nil
 					}
 					if err2 != nil {
+						if e.skipPlanLimit(normPath, local.size, false, err2) {
+							return nil
+						}
 						return err2
 					}
 					e.Manifest.Files[normPath] = ManifestEntry{

@@ -36,6 +36,8 @@ type mockServer struct {
 	historyHits int
 	ops         []string
 	onPut       func(ms *mockServer, path string, baseSeq *int64)
+	// rejectPut, when set, may refuse a PUT /v1/file with an error status + code.
+	rejectPut func(path, content string, baseSeq *int64) (status int, code string)
 }
 
 func (ms *mockServer) recordVersionLocked(rec client.FileRecord) {
@@ -289,6 +291,13 @@ func newMockServerOpts(enableR2 bool) (*mockServer, *httptest.Server) {
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			if ms.onPut != nil {
 				ms.onPut(ms, body.Path, body.BaseSeq)
+			}
+			if ms.rejectPut != nil {
+				if status, code := ms.rejectPut(body.Path, body.Content, body.BaseSeq); status != 0 {
+					w.WriteHeader(status)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": code, "message": code + " (test)"}})
+					return
+				}
 			}
 			ms.ops = append(ms.ops, "PUT:"+body.Path)
 			h := SHA256Hex([]byte(body.Content))
