@@ -34,6 +34,7 @@ import {
   parentPrefixes,
   parseEnvBytes,
   sanitizeContentType,
+  utf8ByteLength,
   validateContent,
 } from "./paths.ts";
 import { resolveR2S3Config } from "./r2-s3.ts";
@@ -87,6 +88,21 @@ export interface VersionSummary {
   blob_key?: string | null;
   updated_at: string;
   updated_by: string;
+}
+
+/** One version in an export page (see docs/export-format.md). */
+export interface ExportVersion {
+  seq: number;
+  path: string;
+  deleted: boolean;
+  hash: string;
+  size: number;
+  content_type: string;
+  storage: StorageKind;
+  updated_at: string;
+  updated_by: string;
+  /** Inline (text) versions only: the version's content. Its UTF-8 bytes hash to `hash`. */
+  content?: string;
 }
 
 export interface SearchHit {
@@ -203,6 +219,8 @@ function toFileMeta(row: Omit<RawFileRow, "content" | "path_lower">): FileMeta {
 }
 
 const MAX_IN_FLIGHT_BLOBS = 10_000;
+/** Rows an export page examines at most, in or out of the token's path scope. */
+const EXPORT_SCAN_ROWS = 5000;
 const MAX_PATCH_EDITS = 100;
 
 export class ClankerDriveDO extends DurableObject<Env> {
@@ -1375,6 +1393,110 @@ export class ClankerDriveDO extends DurableObject<Env> {
           updated_by: r.updated_by,
         })),
       };
+    });
+  }
+
+  /**
+   * One page of every retained version, in ascending seq order, for `GET /v1/export/versions`.
+   * Includes delete tombstones and, for inline (text) versions, their content so an exporter needs no
+   * extra request per small file; R2-backed bytes are fetched by hash via `/v1/blob/<sha>`.
+   *
+   * Pages are bounded three ways so a page stays within Worker CPU/memory limits on any drive: `limit`
+   * versions, `maxBytes` of inline content (at least one version is always returned), and at most
+   * EXPORT_SCAN_ROWS rows examined, which matters for a path-scoped token on a drive where most
+   * versions are out of scope. `next_after` is the cursor for the next page: every version with
+   * seq <= next_after has been considered.
+   */
+  async exportVersions(opts: {
+    after?: number;
+    limit?: number;
+    maxBytes?: number;
+    pathPrefixes?: string[];
+  }): Promise<DoResult<{ versions: ExportVersion[]; next_after: number; has_more: boolean; latest_seq: number }>> {
+    return this.runResult(() => {
+      const after = Math.max(0, Math.floor(opts.after ?? 0));
+      const limit = Math.min(1000, Math.max(1, Math.floor(opts.limit ?? 500)));
+      const maxBytes = Math.min(16 * 1024 * 1024, Math.max(1024, Math.floor(opts.maxBytes ?? 4 * 1024 * 1024)));
+      const pathPrefixes = canonicalizePathPrefixes(opts.pathPrefixes);
+      const latestSeq = this.currentSeq();
+      if (pathPrefixes !== undefined && pathPrefixes.length === 0) {
+        return { versions: [], next_after: latestSeq, has_more: false, latest_seq: latestSeq };
+      }
+
+      // Metadata only; inline content is read per selected row below so out-of-scope or
+      // over-budget rows never pull their content into memory.
+      const cursor = this.sql.exec(
+        `SELECT seq, path, hash, size, deleted, storage, content_type, updated_at, updated_by
+         FROM file_versions
+         WHERE seq > ?
+         ORDER BY seq ASC
+         LIMIT ?`,
+        after,
+        EXPORT_SCAN_ROWS + 1,
+      );
+
+      const versions: ExportVersion[] = [];
+      let totalBytes = 0;
+      let nextAfter = after;
+      let scanned = 0;
+      let hasMore = false;
+      for (const raw of cursor) {
+        const r = raw as unknown as {
+          seq: number;
+          path: string;
+          hash: string;
+          size: number;
+          deleted: number;
+          storage: string;
+          content_type: string;
+          updated_at: string;
+          updated_by: string;
+        };
+        if (scanned >= EXPORT_SCAN_ROWS) {
+          hasMore = true;
+          break;
+        }
+        if (pathPrefixes !== undefined && !isPathAllowedByPrefixes(r.path.toLowerCase(), pathPrefixes)) {
+          scanned++;
+          nextAfter = r.seq;
+          continue;
+        }
+        if (versions.length >= limit) {
+          hasMore = true;
+          break;
+        }
+        const deleted = r.deleted !== 0;
+        const storage = deleted ? "inline" : normStorage(r.storage);
+        const v: ExportVersion = {
+          seq: r.seq,
+          path: r.path,
+          deleted,
+          hash: deleted ? "" : r.hash,
+          size: deleted ? 0 : r.size,
+          content_type: r.content_type || DEFAULT_TEXT_CONTENT_TYPE,
+          storage,
+          updated_at: r.updated_at,
+          updated_by: r.updated_by,
+        };
+        if (!deleted && storage === "inline") {
+          const c = this.sql.exec(`SELECT content FROM file_versions WHERE seq = ?`, r.seq).toArray()[0] as
+            | { content: string }
+            | undefined;
+          v.content = c?.content ?? "";
+        }
+        // Count the version as it will be sent: JSON escaping can make text several times larger.
+        const encodedBytes = utf8ByteLength(JSON.stringify(v));
+        if (versions.length > 0 && totalBytes + encodedBytes > maxBytes) {
+          hasMore = true;
+          break;
+        }
+        scanned++;
+        nextAfter = r.seq;
+        versions.push(v);
+        totalBytes += encodedBytes;
+      }
+      if (!hasMore) nextAfter = Math.max(nextAfter, latestSeq);
+      return { versions, next_after: nextAfter, has_more: hasMore, latest_seq: latestSeq };
     });
   }
 

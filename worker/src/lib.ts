@@ -83,6 +83,10 @@ export {
   normalizePrefix,
 } from "./paths.ts";
 
+/** Identifies `GET /v1/export/versions` pages and the on-disk export (docs/export-format.md). */
+export const EXPORT_FORMAT = "clanker-drive-export";
+export const EXPORT_FORMAT_VERSION = 1;
+
 export interface DrivePrincipal {
   tokenId: string;
   tokenHash: string;
@@ -1748,6 +1752,32 @@ export function createDriveHandler<E extends Env = Env>(
           return eResp(410, "version_deleted", `version seq=${seq.value} for '${path}' is a delete tombstone`);
         }
         return streamRawFileResponse(env, res.data.version, driveVersion);
+      }
+
+      // Export: every retained version (tombstones included) in seq order, paged. Path-scoped tokens
+      // see only their paths. R2-backed bytes come from /v1/blob/<sha> (or its presign-get), which
+      // enforce the same scope. Format: docs/export-format.md.
+      if (method === "GET" && pathname === "/v1/export/versions") {
+        const after = parseNonNegSafeInt(url.searchParams.get("after"));
+        const limit = parseNonNegSafeInt(url.searchParams.get("limit"));
+        const maxBytes = parseNonNegSafeInt(url.searchParams.get("max_bytes"));
+        if (!after.ok || !limit.ok || !maxBytes.ok) {
+          return eResp(400, "invalid_param", "after, limit, and max_bytes must be non-negative integers");
+        }
+        const res = await stub.exportVersions({
+          after: after.value,
+          limit: limit.value,
+          maxBytes: maxBytes.value,
+          pathPrefixes: principal.pathPrefixes,
+        });
+        if (!res.ok) return doResp(res);
+        return jResp({
+          format: EXPORT_FORMAT,
+          format_version: EXPORT_FORMAT_VERSION,
+          drive_id: principal.driveId,
+          ...(principal.pathPrefixes !== undefined ? { path_prefixes: principal.pathPrefixes } : {}),
+          ...res.data,
+        });
       }
 
       // Write endpoints

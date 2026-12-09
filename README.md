@@ -255,11 +255,18 @@ Files (stateless — works without daemon):
   clanker-drive search <query> [--prefix P] [--limit N]
   clanker-drive history <path> [--seq N]             List versions or read historical snapshot
   clanker-drive restore <path> --seq N               Restore a previous version (or undelete)
+  clanker-drive export <dir> [--verify]              Export the drive with its full history (resumable)
 
 Meta:
   clanker-drive upgrade [--force]                    Download latest binary + skill files (restarts daemon)
   clanker-drive version
 ```
+
+## Export
+
+`clanker-drive export <dir>` copies the drive with its full retained history into a local directory: every version of every path (deletes, renames and restores included) in original order with original times and authors, plus each file's bytes stored once per SHA-256. It works the same against a self-hosted drive and Clanker Drive Cloud, so you can move either way with your history. A read-only token is enough; a path-scoped token exports only its paths.
+
+Every blob's hash is verified on download. An interrupted export continues where it stopped when you rerun it, and rerunning a finished export adds only what changed since. `--verify` re-hashes everything on disk and fetches again what is missing or damaged. The format is documented in [docs/export-format.md](docs/export-format.md).
 
 ## MCP (Model Context Protocol)
 
@@ -323,6 +330,7 @@ All routes except the static web UI (`GET /ui`, `/ui/*`) and the sign-in routes 
 | `POST /v1/move` | rw | Atomic rename `{from, to, base_seq?}` (metadata-only for R2) |
 | `GET /v1/search?q=&prefix=&limit=` | ro | Auto-quoted FTS5 + substring fallback (full text for inline, path for R2) |
 | `GET /v1/history?path=&seq=[&raw=1]` | ro | Version list or snapshot (`raw=1` streams raw bytes) |
+| `GET /v1/export/versions?after=&limit=&max_bytes=` | ro | Every retained version (tombstones included) in seq order, paged, inline text included; see [docs/export-format.md](docs/export-format.md) |
 | `GET /v1/health` | ro | File/version stats, DO SQLite size, R2 capabilities, token `scope`, connected WS clients |
 | `POST /v1/backup[?gc_grace_ms=]` | rw | Run version retention prune, DO pressure version offload, safe R2 blob GC, and optional R2 NDJSON backup (note: NDJSON stores `blob_key` pointers for R2 files, not binary payloads) |
 

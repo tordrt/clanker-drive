@@ -66,6 +66,7 @@ Files (stateless CLI — works without daemon):
                                                      Full-text search (inline) + path search (binaries)
   clanker-drive history <path> [--seq N] [-o|--out F] List versions or read snapshot at seq
   clanker-drive restore <path> --seq N               Restore a historical version (or undelete)
+  clanker-drive export <dir> [--verify]              Export the drive with its full history (resumable)
 
 Meta:
   clanker-drive upgrade [--force|-f]                 Download latest clanker-drive binary + skill files
@@ -101,6 +102,7 @@ var commandValueFlags = map[string]map[string]bool{
 	"search":    {"prefix": true, "limit": true, "drive": true},
 	"history":   {"seq": true, "o": true, "out": true, "drive": true},
 	"restore":   {"seq": true, "drive": true},
+	"export":    {"drive": true},
 	"sync":      {"drive": true},
 	"status":    {"drive": true},
 	"whoami":    {"drive": true},
@@ -408,6 +410,8 @@ Flags:
 Example:
   clanker-drive restore notes/todo.md --seq 42
 `, true
+	case "export":
+		return exportHelp, true
 	case "upgrade":
 		return `Usage: clanker-drive upgrade [--force|-f] [--json]
 
@@ -886,6 +890,9 @@ func main() {
 		_, api := requireWritableDrive(cfg, globalDrive)
 		cmdRestore(ctx, api, rest, globalJSON)
 		maybeHintUpgrade(api)
+	case "export":
+		m, api := requireDrive(cfg, globalDrive)
+		cmdExport(ctx, m, api, rest, globalJSON)
 	case "upgrade":
 		_, api := requireDrive(cfg, globalDrive)
 		cmdUpgrade(ctx, cfg, api, rest, globalJSON)

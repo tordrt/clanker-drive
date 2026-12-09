@@ -18,6 +18,7 @@ clanker-drive mv <from> <to>                        # atomic rename / move
 clanker-drive rm <path>                             # soft-delete (recoverable via history)
 clanker-drive history <path> [--seq N] [-o FILE]    # list versions or inspect snapshot
 clanker-drive restore <path> --seq N                # restore version or undelete
+clanker-drive export <dir> [--verify]               # export the drive with its full history (resumable)
 clanker-drive conflicts [ls|diff|resolve]           # list, diff, and resolve .conflict-* files
 clanker-drive status                                # sync/daemon state, conflicts, server health
 clanker-drive daemon install                        # background live sync (launchd/systemd/Scheduled Task)
