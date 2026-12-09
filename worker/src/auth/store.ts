@@ -8,7 +8,10 @@
 // The class is plain synchronous SQL over a small interface so it can run under node:sqlite in
 // unit tests; `now` is always passed in.
 
-import { base64UrlDecode, base64UrlEncode, constantTimeEqual } from "./webauthn.ts";
+import { clientKey } from "./client-ip.ts";
+import { LOGIN_CHALLENGE_TTL_MS, LoginChallenges, loginChallengeExpiry } from "./login-challenge.ts";
+
+export { clientKey };
 
 export type Scope = "ro" | "rw";
 
@@ -89,33 +92,8 @@ export interface CredentialPrincipal {
   label: string;
 }
 
-/** Expands an IPv6 address to its 8 groups as numbers; null if it isn't one. */
-function ipv6Groups(ip: string): number[] | null {
-  const [head, tail = ""] = ip.toLowerCase().split("::");
-  const left = head ? head.split(":") : [];
-  const right = tail ? tail.split(":") : [];
-  const groups = ip.includes("::") ? [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill("0"), ...right] : left;
-  const nums = groups.slice(0, 8).map((g) => parseInt(g || "0", 16));
-  return nums.length === 8 && nums.every((n) => Number.isInteger(n) && n >= 0 && n <= 0xffff) ? nums : null;
-}
-
-/**
- * Who's asking, for rate limits and per-requester caps: the IPv4 address, or the IPv6 /64 (one host
- * usually owns a whole /64). prefixBits 56 gives the coarser key for a connection's whole delegation.
- */
-export function clientKey(ip: string | null | undefined, prefixBits: 64 | 56 = 64): string {
-  if (!ip) return "unknown";
-  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(ip);
-  if (mapped) return mapped[1];
-  if (!ip.includes(":")) return ip.slice(0, 64);
-  const g = ipv6Groups(ip);
-  if (!g) return `bad:${ip.slice(0, 64)}`;
-  const kept = prefixBits === 64 ? g.slice(0, 4) : [...g.slice(0, 3), g[3] & 0xff00];
-  return `${kept.map((n) => n.toString(16)).join(":")}::/${prefixBits}`;
-}
-
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-export const CHALLENGE_TTL_MS = 5 * 60 * 1000;
+export const CHALLENGE_TTL_MS = LOGIN_CHALLENGE_TTL_MS;
 export const DEVICE_REQUEST_TTL_MS = 10 * 60 * 1000;
 export const CLI_POLL_INTERVAL_S = 5;
 export const BROWSER_POLL_INTERVAL_S = 3;
@@ -433,49 +411,27 @@ export class AuthStore {
   // table or crowd out a real sign-in. Single use comes from recording the used ones until expiry.
   // ---------------------------------------------------------------------------
 
-  private async challengeKey(): Promise<CryptoKey> {
-    let raw = this.one<{ value: string }>(`SELECT value FROM auth_meta WHERE key = 'challenge_hmac'`)?.value;
-    if (!raw) {
-      this.sql.exec(`INSERT OR IGNORE INTO auth_meta (key, value) VALUES ('challenge_hmac', ?)`, randomSecret(32));
-      raw = this.one<{ value: string }>(`SELECT value FROM auth_meta WHERE key = 'challenge_hmac'`)!.value;
-    }
-    return crypto.subtle.importKey("raw", base64UrlDecode(String(raw)), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  }
-
-  private async challengeMac(data: Uint8Array): Promise<Uint8Array> {
-    return new Uint8Array(await crypto.subtle.sign("HMAC", await this.challengeKey(), data)).slice(0, 16);
-  }
+  private readonly loginChallenges = new LoginChallenges({
+    readKey: () => this.one<{ value: string }>(`SELECT value FROM auth_meta WHERE key = 'challenge_hmac'`)?.value ?? null,
+    insertKeyIfMissing: (key) => {
+      this.sql.exec(`INSERT OR IGNORE INTO auth_meta (key, value) VALUES ('challenge_hmac', ?)`, key);
+    },
+  });
 
   /** A sign-in challenge (base64url of 16 random bytes ‖ 8-byte expiry ‖ 16-byte MAC). */
-  async issueLoginChallenge(now: number): Promise<string> {
-    const data = new Uint8Array(24);
-    crypto.getRandomValues(data.subarray(0, 16));
-    new DataView(data.buffer).setBigUint64(16, BigInt(now + CHALLENGE_TTL_MS));
-    const out = new Uint8Array(40);
-    out.set(data);
-    out.set(await this.challengeMac(data), 24);
-    return base64UrlEncode(out);
+  issueLoginChallenge(now: number): Promise<string> {
+    return this.loginChallenges.issue(now);
   }
 
   /** Whether this is an unexpired challenge we issued (not whether it was used: see markLoginChallengeUsed). */
   async checkLoginChallenge(challenge: unknown, now: number): Promise<boolean> {
-    if (typeof challenge !== "string" || challenge.length !== 54) return false;
-    let bytes: Uint8Array;
-    try {
-      bytes = base64UrlDecode(challenge, 40);
-    } catch {
-      return false;
-    }
-    if (bytes.length !== 40 || base64UrlEncode(bytes) !== challenge) return false;
-    const data = bytes.slice(0, 24);
-    if (!constantTimeEqual(await this.challengeMac(data), bytes.slice(24))) return false;
-    return Number(new DataView(data.buffer).getBigUint64(16)) > now;
+    return (await this.loginChallenges.check(challenge, now)) !== null;
   }
 
   /** Records a checked challenge as used. False if it already was (a replay). Synchronous: no interleaving. */
   markLoginChallengeUsed(challenge: string, challengeHash: string, now: number): boolean {
-    const bytes = base64UrlDecode(challenge, 40);
-    const expiresAt = Number(new DataView(bytes.buffer, bytes.byteOffset).getBigUint64(16));
+    const expiresAt = loginChallengeExpiry(challenge);
+    if (expiresAt === null) return false;
     this.prune(now);
     return (
       this.rows(`INSERT INTO auth_used_challenges (hash, expires_at) VALUES (?, ?) ON CONFLICT(hash) DO NOTHING RETURNING hash`, challengeHash, expiresAt)

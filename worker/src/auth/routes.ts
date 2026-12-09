@@ -42,6 +42,7 @@ import {
   type CredentialPrincipal,
   type DeviceRequestView,
 } from "./store.ts";
+import { clientIp } from "./client-ip.ts";
 import {
   base64UrlEncode,
   SUPPORTED_PUBKEY_ALGS,
@@ -139,8 +140,7 @@ async function readBody(request: Request): Promise<Record<string, unknown>> {
 export function clientInfo(request: Request): ClientInfo {
   return {
     userAgent: request.headers.get("User-Agent") ?? undefined,
-    // CF-Connecting-IP is set by Cloudflare's edge and can't be supplied by the client there.
-    ip: request.headers.get("CF-Connecting-IP") ?? undefined,
+    ip: clientIp(request) ?? undefined,
     country: request.headers.get("CF-IPCountry") ?? undefined,
   };
 }

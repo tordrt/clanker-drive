@@ -4,10 +4,8 @@
  *
  * Supports ES256 (-7, P-256), RS256 (-257, RSASSA-PKCS1-v1_5), and EdDSA (-8, Ed25519).
  *
- * Ported from clanker-drive-cloud (worker/src/lib/webauthn.ts). Changes since the port, worth taking back:
- * - authenticatorData must not carry trailing bytes unless the extensions (ED) flag is set;
- * - the backup-state (BS) flag without backup-eligible (BE) is rejected, as the spec requires;
- * - rawId, when sent, must equal id.
+ * Published as part of "clanker-drive/auth" so hosts embedding clanker-drive verify passkeys with this
+ * same code instead of keeping a copy.
  */
 
 export const COSE_ALG_ES256 = -7;
