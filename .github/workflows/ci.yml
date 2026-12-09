@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # The release workflow runs this first, on the tagged commit.
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cli/go.mod
+          cache-dependency-path: cli/go.sum
+      - run: npm ci
+      # Host binary + web UI build, typecheck, Go tests, Worker unit tests, wrangler dev + 2-daemon E2E.
+      - run: npm test
+      - name: version.json is current
+        # build:host bumps version.json when cli/ or skill/ changed; that bump has to be committed.
+        run: |
+          if ! git diff --quiet -- version.json; then
+            git diff -- version.json
+            echo "::error file=version.json::cli/ or skill/ changed without the version.json bump: run npm run build and commit version.json (and worker/src/bundle.ts)"
+            exit 1
+          fi
+      - name: Published packages install and work in a host app
+        run: npm run check:packages

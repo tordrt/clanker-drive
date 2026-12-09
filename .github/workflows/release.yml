@@ -1,0 +1,127 @@
+name: Release
+
+# Push a tag vX.Y.Z (matching the version in package.json and web/package.json) to release:
+#   1. the CI suite on the tagged commit;
+#   2. a GitHub release with the 6 CLI binaries, the skill files and SHA256SUMS.txt;
+#   3. clanker-drive and @clanker-drive/web on npm at X.Y.Z (with provenance while the repo is public);
+#   4. an `oss_release` repository_dispatch to vars.CLOUD_REPO (clanker-drive-cloud's sync-oss-release.yml).
+# Every step skips what an earlier run already did, so a failed release can be re-run.
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write # create the GitHub release
+      id-token: write # npm trusted publishing and provenance
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          registry-url: https://registry.npmjs.org
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cli/go.mod
+          cache-dependency-path: cli/go.sum
+      - run: npm ci
+
+      - name: Tag matches both package versions
+        id: meta
+        run: |
+          SEMVER="$(node -p 'require("./package.json").version')"
+          WEB="$(node -p 'require("./web/package.json").version')"
+          if [ "$TAG" != "v$SEMVER" ] || [ "$WEB" != "$SEMVER" ]; then
+            echo "::error::tag $TAG, clanker-drive $SEMVER, @clanker-drive/web $WEB: bump both package.json files to the tag's version"
+            exit 1
+          fi
+          echo "semver=$SEMVER" >> "$GITHUB_OUTPUT"
+
+      - name: Build the 6 CLI binaries, web UI and bundle
+        run: |
+          npm run build
+          if ! git diff --quiet -- version.json; then
+            echo "::error file=version.json::cli/ or skill/ changed without the version.json bump: run npm run build and commit it, then tag again"
+            exit 1
+          fi
+          echo "DRIVE_VERSION=$(node -p 'require("./version.json").version')" >> "$GITHUB_ENV"
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p release
+          cp dist/bin/clanker-drive-* release/
+          # The skill files the CLI installs (SKILL.md, CLI.md, HYGIENE.md), flat beside the binaries.
+          find skill -maxdepth 1 -type f -name '*.md' -exec cp {} release/ \;
+          (cd release && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          test "$(find release -name 'clanker-drive-*' | wc -l)" -eq 6
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" release/* --verify-tag --title "$TAG" --generate-notes \
+              --notes "CLI protocol version $DRIVE_VERSION."
+            exit 0
+          fi
+          # A re-run: an earlier run may have stopped mid-upload, leaving a draft or missing assets.
+          missing="$(comm -23 <(find release -type f -printf "%f\n" | sort) <(gh release view "$TAG" --json assets --jq '.assets[].name' | sort))"
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = "false" ] && [ -z "$missing" ]; then
+            echo "Release $TAG is already published with every asset."
+            exit 0
+          fi
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = "false" ]; then
+            echo "::error::Release $TAG is published but lacks: $missing. Delete it (gh release delete $TAG) and re-run."
+            exit 1
+          fi
+          gh release upload "$TAG" release/* --clobber
+          gh release edit "$TAG" --draft=false
+
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          # Provenance needs a public repository; trusted publishing adds it on its own there.
+          NPM_CONFIG_PROVENANCE: ${{ github.event.repository.private == false }}
+          SEMVER: ${{ steps.meta.outputs.semver }}
+        run: |
+          npm --version
+          for pkg in web .; do
+            name="$(node -p "require('./$pkg/package.json').name")"
+            if npm view "$name@$SEMVER" version >/dev/null 2>&1; then
+              echo "$name@$SEMVER is already on npm."
+              continue
+            fi
+            # prepack runs build:lib.
+            (cd "$pkg" && npm publish --access public)
+          done
+
+      - name: Tell clanker-drive-cloud
+        env:
+          GH_TOKEN: ${{ secrets.CLOUD_DISPATCH_TOKEN }}
+          CLOUD_REPO: ${{ vars.CLOUD_REPO }}
+          SEMVER: ${{ steps.meta.outputs.semver }}
+        run: |
+          if [ -z "$CLOUD_REPO" ] || [ -z "$GH_TOKEN" ]; then
+            echo "::warning::vars.CLOUD_REPO or secrets.CLOUD_DISPATCH_TOKEN is not set: clanker-drive-cloud was not told about $TAG"
+            exit 0
+          fi
+          jq -n --arg tag "$TAG" --arg semver "$SEMVER" --argjson version "$DRIVE_VERSION" \
+            '{event_type: "oss_release", client_payload: {tag: $tag, version: $version, semver: $semver}}' \
+            | gh api "repos/$CLOUD_REPO/dispatches" --method POST --input -
+          echo "Sent oss_release $TAG (CLI version $DRIVE_VERSION, npm $SEMVER) to $CLOUD_REPO"
