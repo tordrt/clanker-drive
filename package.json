@@ -21,13 +21,15 @@
     "build": "node scripts/build-release.mjs",
     "build:host": "node scripts/build-release.mjs --host-only",
     "build:lib": "tsc -p tsconfig.lib.json",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.lib.json --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.lib.json --noEmit && npm --workspace web run typecheck",
     "dev": "npm run build:host && wrangler dev",
     "deploy": "npm run build && wrangler deploy",
     "test:go": "cd cli && go test -v ./...",
     "test:unit": "node --test tests/unit/*.test.mjs",
     "test:integration": "node --test --test-concurrency=1 tests/integration/*.test.mjs",
-    "test": "npm run build:host && npm run typecheck && npm run test:go && node --test --test-concurrency=1 tests/unit/*.test.mjs tests/integration/*.test.mjs"
+    "test": "npm run build:host && npm run typecheck && npm run test:go && node --test --test-concurrency=1 tests/unit/*.test.mjs tests/integration/*.test.mjs",
+    "build:ui": "npm --workspace web run build",
+    "dev:ui": "npm --workspace web run dev"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261203.1",
@@ -37,6 +39,10 @@
   },
   "allowScripts": {
     "esbuild@0.28.2": true,
-    "workerd@1.20261201.1": true
-  }
+    "workerd@1.20261201.1": true,
+    "esbuild@0.25.12": true
+  },
+  "workspaces": [
+    "web"
+  ]
 }
