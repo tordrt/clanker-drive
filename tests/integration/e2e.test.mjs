@@ -79,7 +79,7 @@ test("full Worker + SQLite DO + Go CLI + 2-daemon live sync E2E", async (t) => {
   const r2Toml =
     baseToml
       .replace('main = "worker/src/index.ts"', `main = "${path.join(ROOT, "worker", "src", "index.ts")}"`)
-      .replace('directory = "./dist/bin"', `directory = "${path.join(ROOT, "dist", "bin")}"`) +
+      .replace('directory = "./dist"', `directory = "${path.join(ROOT, "dist")}"`) +
     `\n[[r2_buckets]]\nbinding = "DRIVE_BUCKET"\nbucket_name = "clanker-drive-blobs-test"\n` +
     `\n[[r2_buckets]]\nbinding = "BACKUP_BUCKET"\nbucket_name = "clanker-drive-backups-test"\n`;
   fs.writeFileSync(r2ConfigPath, r2Toml, "utf8");
@@ -162,6 +162,26 @@ test("full Worker + SQLite DO + Go CLI + 2-daemon live sync E2E", async (t) => {
   const binBuf = Buffer.from(await binResp.arrayBuffer());
   const actualSha = crypto.createHash("sha256").update(binBuf).digest("hex");
   assert.equal(actualSha, expectedSha);
+
+  // /bin stays behind auth now that dist/ (not dist/bin/) is the Static Assets root.
+  assert.equal((await fetch(`${baseUrl}/bin/${hostTarget()}`)).status, 401);
+  assert.equal((await fetch(`${baseUrl}/bin/clanker-drive-${hostTarget()}`)).status, 401);
+  assert.equal((await fetch(`${baseUrl}/clanker-drive-${hostTarget()}`)).status, 401);
+
+  // Public web UI (dist/ui): no token needed, SPA fallback, strict CSP, hashed assets.
+  const uiIndex = await fetch(`${baseUrl}/ui/file?path=notes%2Fa.md&history=1`);
+  assert.equal(uiIndex.status, 200);
+  assert.match(uiIndex.headers.get("Content-Type") ?? "", /text\/html/);
+  assert.match(uiIndex.headers.get("Content-Security-Policy") ?? "", /script-src 'self';.*connect-src 'self'/);
+  const uiHtml = await uiIndex.text();
+  assert.ok(!/<script(?![^>]*\bsrc=)[^>]*>/.test(uiHtml), "index.html has no inline scripts");
+  const uiScript = /src="(\/ui\/assets\/[^"]+\.js)"/.exec(uiHtml)?.[1];
+  assert.ok(uiScript, "index.html references a bundled script");
+  const uiJs = await fetch(`${baseUrl}${uiScript}`);
+  assert.equal(uiJs.status, 200);
+  assert.match(uiJs.headers.get("Content-Type") ?? "", /javascript/);
+  assert.match(uiJs.headers.get("Cache-Control") ?? "", /immutable/);
+  assert.equal((await fetch(`${baseUrl}/ui`, { redirect: "manual" })).status, 308);
 
   // Verify unauthenticated 401 omits X-Clanker-Drive-Version and includes nosniff.
   const unauthResp = await fetch(`${baseUrl}/v1/health`);

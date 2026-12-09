@@ -226,7 +226,7 @@ test("multi-host sync: network partition, .clankerignore E2E, 3+ hosts/RO, and S
   const r2Toml =
     baseToml
       .replace('main = "worker/src/index.ts"', `main = "${path.join(ROOT, "worker", "src", "index.ts")}"`)
-      .replace('directory = "./dist/bin"', `directory = "${path.join(ROOT, "dist", "bin")}"`) +
+      .replace('directory = "./dist"', `directory = "${path.join(ROOT, "dist")}"`) +
     `\n[[r2_buckets]]\nbinding = "DRIVE_BUCKET"\nbucket_name = "clanker-drive-blobs-multihost"\n` +
     `\n[[r2_buckets]]\nbinding = "BACKUP_BUCKET"\nbucket_name = "clanker-drive-backups-multihost"\n`;
   fs.writeFileSync(r2ConfigPath, r2Toml, "utf8");

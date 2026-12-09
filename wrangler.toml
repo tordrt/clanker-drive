@@ -3,9 +3,13 @@ main = "worker/src/index.ts"
 compatibility_date = "2026-11-15"
 workers_dev = true
 
-# Cross-compiled Go binaries served behind Worker bearer auth (/bin/:target).
+# dist/bin/: cross-compiled Go binaries, served behind Worker bearer auth (/bin/:target).
+# dist/ui/: the public web UI (/ui), served by the Worker with a strict CSP.
+# run_worker_first keeps every asset behind the Worker's routing; nothing is served directly.
 [assets]
-directory = "./dist/bin"
+directory = "./dist"
+html_handling = "none"
+not_found_handling = "none"
 binding = "ASSETS"
 run_worker_first = true
 

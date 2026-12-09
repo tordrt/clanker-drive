@@ -1,6 +1,7 @@
 import type { Env } from "./env.d.ts";
 import { authenticate, parseTokens, sha256Hex, type Principal } from "./auth.ts";
 import { ClankerDriveDO, type DoResult, type FileRecord, type PatchEdit, type UploadSession } from "./drive-do.ts";
+import { isUiPath, serveUi } from "./ui.ts";
 import { handleMcpPayload, isTextLikeContentType, SUPPORTED_PROTOCOL_VERSIONS, type McpBackend } from "./mcp.ts";
 import {
   DEFAULT_BINARY_CONTENT_TYPE,
@@ -119,6 +120,8 @@ export interface DriveHooks<E extends Env = Env> {
     event: { kind: string; path: string; seq?: number; liveBytes?: number },
   ): Promise<void>;
   handleDistribution?: boolean;
+  /** Serve the public web UI at /ui (static; data still needs a token). Defaults to handleDistribution. */
+  serveUi?: boolean;
   allowBackupEndpoint?: boolean;
   /** WebSocket revocation mode: "env" re-checks env.CLANKER_DRIVE_TOKENS; "custom" relies on push revokeToken + bounded TTL. */
   wsAuthMode?: "env" | "custom";
@@ -1301,6 +1304,11 @@ export function createDriveHandler<E extends Env = Env>(
         pathname = driveMatch[2];
       }
 
+      // Public web UI: static assets only, served before auth. Never under /d/:driveId.
+      if (!driveMatch && isUiPath(pathname) && (hooks.serveUi ?? hooks.handleDistribution !== false)) {
+        return serveUi(request, env.ASSETS, pathname);
+      }
+
       const driveVersion = hooks.getDriveVersion ? await hooks.getDriveVersion(env) : undefined;
       const jResp = (data: unknown, status = 200, includeVersion = true) =>
         jsonResp(data, status, includeVersion, driveVersion);
@@ -1448,7 +1456,7 @@ export function createDriveHandler<E extends Env = Env>(
           }
           const ext = target.startsWith("windows-") ? ".exe" : "";
           const filename = `clanker-drive-${target}${ext}`;
-          const assetUrl = new URL(`/${filename}`, request.url);
+          const assetUrl = new URL(`/bin/${filename}`, request.url);
           const assetResp = await env.ASSETS.fetch(new Request(assetUrl.toString(), { method: "GET" }));
           if (!assetResp.ok) {
             return eResp(404, "binary_not_found", `binary for target '${target}' not found in assets`);

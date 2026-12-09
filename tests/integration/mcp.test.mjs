@@ -64,7 +64,7 @@ test("Streamable HTTP /mcp endpoint E2E (auth, scopes, CRUD, search, history, re
   const r2Toml =
     baseToml
       .replace('main = "worker/src/index.ts"', `main = "${path.join(ROOT, "worker", "src", "index.ts")}"`)
-      .replace('directory = "./dist/bin"', `directory = "${path.join(ROOT, "dist", "bin")}"`) +
+      .replace('directory = "./dist"', `directory = "${path.join(ROOT, "dist")}"`) +
     `\n[[r2_buckets]]\nbinding = "DRIVE_BUCKET"\nbucket_name = "clanker-drive-mcp-blobs-test"\n`;
   fs.writeFileSync(r2ConfigPath, r2Toml, "utf8");
 

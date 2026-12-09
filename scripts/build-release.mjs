@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Cross-compiles the Go `clanker-drive` binary into dist/bin/ (served via Workers Static Assets)
-// and generates worker/src/bundle.ts (DRIVE_VERSION, SKILL_MD, BINARY_SHA256).
+// Cross-compiles the Go `clanker-drive` binary into dist/bin/, builds the web UI into dist/ui/
+// (both served via Workers Static Assets from dist/), and generates worker/src/bundle.ts
+// (DRIVE_VERSION, SKILL_MD, BINARY_SHA256). Pass --no-ui to skip the UI build.
 
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -10,7 +11,9 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI_DIR = path.join(ROOT, "cli");
-const DIST_BIN = path.join(ROOT, "dist", "bin");
+const DIST = path.join(ROOT, "dist");
+const DIST_BIN = path.join(DIST, "bin");
+const WEB_DIR = path.join(ROOT, "web");
 const SKILL_DIR = path.join(ROOT, "skill");
 const VERSION_FILE = path.join(ROOT, "version.json");
 const BUNDLE_OUT = path.join(ROOT, "worker", "src", "bundle.ts");
@@ -25,6 +28,7 @@ const ALL_TARGETS = [
 ];
 
 const hostOnly = process.argv.includes("--host-only");
+const skipUi = process.argv.includes("--no-ui");
 
 function hostTarget() {
   const osMap = { darwin: "darwin", linux: "linux", win32: "windows" };
@@ -187,3 +191,12 @@ fs.writeFileSync(BUNDLE_OUT, bundleSource);
 console.log(
   `Built clanker-drive v${version} (${Object.keys(orderedShaMap).join(", ")}) -> worker/src/bundle.ts`,
 );
+
+// dist/ is the Static Assets root: keep the npm library output (dist/worker, from build:lib) out of it.
+fs.writeFileSync(path.join(DIST, ".assetsignore"), "worker/\n");
+
+if (!skipUi) {
+  const { build } = await import("vite");
+  await build({ root: WEB_DIR, configFile: path.join(WEB_DIR, "vite.config.ts"), logLevel: "warn" });
+  console.log("Built web UI -> dist/ui/");
+}
