@@ -1,6 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env.d.ts";
 import { sha256Hex, validTokenHashes } from "./auth.ts";
+import { AuthStore, authTablesExist, type AuthSql, type CredentialPrincipal } from "./auth/store.ts";
+import { handleAuthRequest, isAuthRoute } from "./auth/routes.ts";
 import {
   DEFAULT_BINARY_CONTENT_TYPE,
   DEFAULT_DIRECT_MAX_FILE_BYTES,
@@ -208,6 +210,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
   private inFlightBlobs = new Map<string, Map<string, number>>();
   private gcDeletingBlobs = new Map<string, number>();
   private nextLeaseSeq = 0;
+  private authStoreCache: AuthStore | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -215,6 +218,42 @@ export class ClankerDriveDO extends DurableObject<Env> {
     ctx.blockConcurrencyWhile(async () => {
       this.migrate();
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // Sign-in state (self-hosted): tables created on first use, see auth/store.ts
+  // -------------------------------------------------------------------------
+
+  private authSql(): AuthSql {
+    return {
+      exec: (query, ...bindings) => this.sql.exec(query, ...bindings) as unknown as { toArray(): never[] },
+      transaction: (fn) => this.ctx.storage.transactionSync(fn),
+    };
+  }
+
+  private authStore(): AuthStore {
+    this.authStoreCache ??= new AuthStore(this.authSql());
+    return this.authStoreCache;
+  }
+
+  /** The store if this drive has ever been signed in to; never creates the tables. */
+  private existingAuthStore(): AuthStore | null {
+    if (this.authStoreCache) return this.authStoreCache;
+    return authTablesExist(this.authSql()) ? this.authStore() : null;
+  }
+
+  /** Resolve a session cookie or CLI device token (by SHA-256 hex) to who it belongs to. */
+  async authLookup(kind: "session" | "device", tokenHash: string): Promise<CredentialPrincipal | null> {
+    return this.existingAuthStore()?.lookupCredential(kind, tokenHash, Date.now()) ?? null;
+  }
+
+  private closeSocketsFor(tokenHashes: string[]): void {
+    void this.revokeTokens(tokenHashes);
+  }
+
+  /** env-mode WebSocket check: an env token, or a CLI device token that hasn't been revoked. */
+  private isLiveEnvModeHash(hash: string, envValid: Set<string>): boolean {
+    return envValid.has(hash) || (this.existingAuthStore()?.isLiveDeviceTokenHash(hash) ?? false);
   }
 
   private hasR2(): boolean {
@@ -705,6 +744,13 @@ export class ClankerDriveDO extends DurableObject<Env> {
 
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if (isAuthRoute(url.pathname)) {
+      return handleAuthRequest(request, {
+        store: this.authStore(),
+        env: this.env,
+        closeSockets: (hashes) => this.closeSocketsFor(hashes),
+      });
+    }
     if (url.pathname === "/v1/ws") {
       if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
         return new Response("Expected WebSocket upgrade", { status: 426 });
@@ -787,7 +833,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
     }
     if ((att.authMode ?? "env") === "env") {
       const valid = await validTokenHashes(this.env.CLANKER_DRIVE_TOKENS);
-      if (!valid.has(att.tokenHash)) {
+      if (!this.isLiveEnvModeHash(att.tokenHash, valid)) {
         try {
           ws.close(4001, "token_revoked");
         } catch {
@@ -912,6 +958,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
     this.inFlightBlobs.clear();
     this.gcDeletingBlobs.clear();
     await this.ctx.storage.deleteAll();
+    this.authStoreCache = null; // its tables are gone; recreated lazily on the next sign-in
     this.migrate();
   }
 
@@ -938,7 +985,7 @@ export class ClankerDriveDO extends DurableObject<Env> {
         if (envValid === null) {
           envValid = await validTokenHashes(this.env.CLANKER_DRIVE_TOKENS);
         }
-        if (!envValid.has(att.tokenHash)) {
+        if (!this.isLiveEnvModeHash(att.tokenHash, envValid)) {
           try {
             ws.close(4001, "token_revoked");
           } catch {

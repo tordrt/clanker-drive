@@ -6,6 +6,9 @@ export interface Env {
   DRIVE_BUCKET?: R2Bucket;
   BACKUP_BUCKET?: R2Bucket;
   CLANKER_DRIVE_TOKENS?: string;
+  // Optional sign-in pinning for custom domains (default: the request's own origin / host):
+  CLANKER_DRIVE_ORIGIN?: string;
+  CLANKER_DRIVE_RP_ID?: string;
   CLANKER_DRIVE_LOCATION_HINT?: string;
   CLANKER_DRIVE_INLINE_MAX_BYTES?: string;
   CLANKER_DRIVE_MAX_FILE_BYTES?: string;

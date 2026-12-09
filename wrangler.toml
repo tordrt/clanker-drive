@@ -26,6 +26,10 @@ new_sqlite_classes = ["ClankerDriveDO"]
 # Optional DO placement hint used when the singleton is first created:
 # wnam | enam | sam | weur | eeur | apac | oc | afr | me  (empty = automatic)
 CLANKER_DRIVE_LOCATION_HINT = ""
+# Optional web sign-in pins (empty = taken from the request host). Set both when the drive has a custom
+# domain, e.g. "https://drive.example.com" and "example.com" (the RP ID must be the origin's host or a parent).
+CLANKER_DRIVE_ORIGIN = ""
+CLANKER_DRIVE_RP_ID = ""
 # Optional storage tuning overrides (empty = defaults: 256 KiB inline, 95 MiB Worker stream / 50 GiB direct R2, 7.5 GB DO pressure valve):
 CLANKER_DRIVE_INLINE_MAX_BYTES = ""
 CLANKER_DRIVE_MAX_FILE_BYTES = ""

@@ -2,6 +2,9 @@ import type { Env } from "./env.d.ts";
 import { authenticate, parseTokens, sha256Hex, type Principal } from "./auth.ts";
 import { ClankerDriveDO, type DoResult, type FileRecord, type PatchEdit, type UploadSession } from "./drive-do.ts";
 import { isUiPath, serveUi } from "./ui.ts";
+import { requestCredential } from "./auth/gate.ts";
+import { isAuthRoute } from "./auth/routes.ts";
+import { DEVICE_TOKEN_PREFIX } from "./auth/store.ts";
 import { handleMcpPayload, isTextLikeContentType, SUPPORTED_PROTOCOL_VERSIONS, type McpBackend } from "./mcp.ts";
 import {
   DEFAULT_BINARY_CONTENT_TYPE,
@@ -113,6 +116,11 @@ export interface DriveRequestContext<E extends Env = Env> {
 
 export interface DriveHooks<E extends Env = Env> {
   authenticate(request: Request, env: E, ctx: ExecutionContext): Promise<DrivePrincipal | Response | null>;
+  /**
+   * Answer a request before authentication (return null to continue). Self-hosted uses it for the
+   * sign-in routes (/auth/*, /oauth/device/*, /v1/auth/logout). Not called for /ui or /d/:driveId paths.
+   */
+  handleRequest?(request: Request, env: E, ctx: ExecutionContext, pathname: string): Promise<Response | null>;
   getDriveStub?(principal: DrivePrincipal, env: E): DurableObjectStub<ClankerDriveDO>;
   getBlobPrefix?(driveId: string): string;
   getBackupPrefix?(driveId: string): string;
@@ -1257,16 +1265,35 @@ export function createSelfHostedHooks(opts?: {
 }): DriveHooks<Env> {
   return {
     async authenticate(request, env) {
-      const tokens = parseTokens(env.CLANKER_DRIVE_TOKENS);
-      const p: Principal | null = await authenticate(request.headers.get("Authorization"), tokens);
-      if (!p) return null;
+      // Bearer: CLANKER_DRIVE_TOKENS first (no Durable Object call), then CLI device tokens issued by
+      // `clanker-drive login`. Session cookie: the web UI, /v1 only, same-origin only (auth/gate.ts).
+      const cred = requestCredential(request, env);
+      if (cred.kind === "none") return null;
+      if (cred.kind === "reject") return errResp(cred.status, cred.code, cred.message, undefined, false);
+      if (cred.kind === "bearer") {
+        const p: Principal | null = await authenticate(`Bearer ${cred.token}`, parseTokens(env.CLANKER_DRIVE_TOKENS));
+        if (p) {
+          return { tokenId: p.tokenHash, tokenHash: p.tokenHash, label: p.label, scope: p.scope, driveId: "main" };
+        }
+        if (!cred.token.startsWith(DEVICE_TOKEN_PREFIX) || cred.token.length > 128) return null;
+      }
+      const secret = cred.kind === "bearer" ? cred.token : cred.value;
+      const hash = await sha256Hex(secret);
+      const found = await getStub(env, "main").authLookup(cred.kind === "bearer" ? "device" : "session", hash);
+      if (!found) return null;
       return {
-        tokenId: p.tokenHash,
-        tokenHash: p.tokenHash,
-        label: p.label,
-        scope: p.scope,
+        tokenId: `${found.kind}:${found.id}`,
+        tokenHash: hash,
+        label: found.label,
+        userId: found.personId,
+        scope: found.scope,
         driveId: "main",
       };
+    },
+    async handleRequest(request, env, _ctx, pathname) {
+      if (!isAuthRoute(pathname)) return null;
+      // The sign-in routes live in the "main" Durable Object next to the auth tables.
+      return getStub(env, "main").fetch(request);
     },
     handleDistribution: true,
     serveUi: true,
@@ -1325,6 +1352,11 @@ export function createDriveHandler<E extends Env = Env>(
       const doResp = <T>(res: DoResult<T>, okStatus = 200) => fromDo(res, okStatus, driveVersion);
       const hdrs = (extra?: Record<string, string>, includeVersion = true) =>
         baseHeaders(extra, includeVersion, driveVersion);
+
+      if (!driveMatch && hooks.handleRequest) {
+        const early = await hooks.handleRequest(request, env, ctx, pathname);
+        if (early) return early;
+      }
 
       const authResult = await hooks.authenticate(request, env, ctx);
       if (authResult instanceof Response) {
