@@ -130,13 +130,31 @@ The installer detects your OS/arch, downloads `/bin/<os>-<arch>` (verified via `
 
 ## Sync behavior & guarantees
 
-- **Pure folder:** `~/clanker-drive` (single-drive, or `~/clanker-drive/<slug>` & `~/clanker-drive/shared/<slug>` in multi-drive mode) contains only your files. Sync state (`manifest.json`, `status.json`, `sync.lock`, `daemon.lock`, `daemon.log`) lives in `~/.local/state/clanker-drive/` (`%LOCALAPPDATA%\clanker-drive\state` on Windows), with per-drive manifests isolated under `drives/<drive_id>/` in multi-drive mode.
+- **Pure folder:** `~/clanker-drive` (your home drive) contains only your files. With Clanker Drive Cloud, other drives sync to `~/clanker-drives/<slug>` and shared ones to `~/clanker-drives/shared/<slug>` (configs created before this layout keep `~/clanker-drive/<slug>`); `clanker-drive where --drive <slug>` prints any drive's folder. Sync state (`manifest.json`, `status.json`, `sync.lock`, `daemon.lock`, `daemon.log`) lives in `~/.local/state/clanker-drive/` (`%LOCALAPPDATA%\clanker-drive\state` on Windows), with per-drive manifests isolated under `drives/<drive_id>/` in multi-drive mode.
 - **Multi-drive & read-only sync:** A single `clanker-drive daemon` can supervise multiple drives (multiple self-hosted Workers and/or hosted personal + shared drives) and reloads mounts live on `SIGHUP`. Drives with a `scope: "ro"` token or `--ro` mount run pull-only (no `fsnotify` watcher, no 403 push retries) and preserve local edits as `.conflict-*` files.
 - **Root-confined I/O:** All local sync reads, writes, renames, and deletes run through Go's `*os.Root` (`os.OpenRoot`) with symlink and path-traversal protection.
 - **Notify-only WebSocket + HTTP/2 sync:** WebSocket Hibernation carries only tiny ~100-byte `{type: "change", seq, ...}` hints (keeping idle DO cost ~$0); actual pulls use byte-paginated `GET /v1/changes?since=` and pushes use HTTP `PUT`/`DELETE`/`POST` over HTTP/2.
 - **Lossless conflicts:** If two machines edit the same file while offline, the local copy is saved to `<stem>.conflict-<device>-<YYYYMMDD-HHMMSS>-<hash6><ext>` (synced to all devices) and the canonical remote version is applied. All historical versions are also kept in `file_versions` (30-day + min 50 versions/path retention).
 - **Cross-OS safety:** UTF-8 NFC path normalization, case-insensitive live path uniqueness (supporting case-only `clanker-drive mv`), file-vs-directory prefix exclusion, and Windows reserved-name/character checks prevent macOS APFS ↔ Linux ext4 ↔ Windows NTFS collisions.
 - **Ignored & skipped (`.clankerignore` & per-device cap):** Ignore rules live in a synced, `.gitignore`-style `.clankerignore` at the drive root (seeded on `clanker-drive init` for fresh drives with `.obsidian/`, `.DS_Store`, `Thumbs.db`, `.Spotlight-V100`, `.Trashes`, `.#*`, `*.swp`, `*.swo`, `*.tmp`, `*~`). Edit or empty `.clankerignore` to override defaults (`.git/` and internal `.cd-tmp-*` temp files are always hard-ignored for safety). By default, daemon auto-sync caps per-device downloads/uploads at `256 MiB` (`max_sync_file_bytes` in `config.json` or `CLANKER_DRIVE_MAX_SYNC_FILE_BYTES`, set `0` for unlimited) while stateless `clanker-drive read --out` / `write --file` supports the server's full `max_file_bytes` (up to 50 GiB+ with direct R2). Symlinks and oversized files are skipped cleanly and surfaced in `clanker-drive status`.
+
+- **Plan limits:** If the server refuses a file because storage is full (`402 quota_exceeded`) or the file is over the plan's limit (`413 file_too_large`), only that file is skipped and retried on later passes; everything else keeps syncing. `clanker-drive status` shows "N files not uploaded: storage full (upgrade or free space)".
+
+## Moving to Clanker Drive Cloud
+
+Run `clanker-drive login` on each device that was set up with `clanker-drive init`, ideally on the same day. It:
+
+1. syncs `~/clanker-drive` with your self-hosted server one last time;
+2. signs in to the cloud in your browser;
+3. compares the folder with your cloud drive "personal" (path and size first, hashes only where needed) and asks only when both sides changed:
+   - folder empty → downloads; cloud drive empty → one "Upload N files? [Y/n]"; one side is a subset → proceeds;
+   - otherwise: **Merge** (recommended; differing files are kept as `.conflict-*` copies), **Use cloud** (moves the folder to `~/clanker-drive.before-cloud-<date>`, then downloads), **Keep separate** (mounts the cloud drive at `~/clanker-drives/personal`), or **Cancel**. There's no "overwrite the cloud" option;
+4. stops before changing anything if the upload can't fit your plan, and lists files over the plan's per-file limit (they stay local);
+5. makes `~/clanker-drive` your cloud drive, archives the old sync state and token in `~/.local/state/clanker-drive/legacy/<date>/` (undo with `clanker-drive login --rollback-legacy`), and restarts the daemon.
+
+The first device to switch leaves `CLANKER-DRIVE-MOVED.md` on the self-hosted drive so people and agents on devices that haven't switched see it; later devices remove it locally so it never reaches the cloud. `login` also lists agent configs (`~/.claude.json`, `~/.cursor/mcp.json`, `~/.codex/config.toml`, `~/.mcp.json`) that still point at the old server, without changing them; create cloud tokens for those at https://app.clankerdrive.com/tokens.
+
+Scripts and agents can't answer prompts: with `--json` or without a TTY, `login` exits `1` with the counts and choices; re-run with `--existing=merge|cloud|separate`, or `--yes` to confirm the first upload. Version history stays on the self-hosted Worker; keep it running for a few weeks if you need it, then `npx wrangler delete` it and its R2 buckets.
 
 ## CLI
 
@@ -145,8 +163,11 @@ Add `--json` to any command, and `--drive <slug|id>` when targeting a specific m
 ```text
 Auth, drives & daemon:
   clanker-drive init [--url URL] [--token TOKEN] [--dir ~/clanker-drive] [--device NAME] [--no-daemon]
-  clanker-drive login [--url URL] [--root-dir ~/clanker-drive] [--device NAME] [--no-daemon]
+  clanker-drive login [--url URL] [--root-dir ~/clanker-drives] [--device NAME] [--no-daemon]
+                      [--existing merge|cloud|separate] [--yes]
+  clanker-drive login --rollback-legacy              Undo a self-hosted -> cloud switch
   clanker-drive logout | whoami
+  clanker-drive where [--drive <slug|id>]            Print a drive's local folder (default: home drive)
   clanker-drive drives [ls]                          List available & mounted drives
   clanker-drive drives mount <slug|id> [--dir PATH] [--ro] [--no-sync]
   clanker-drive drives mount --all [--ro] [--no-sync]
