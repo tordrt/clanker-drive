@@ -15,7 +15,8 @@ Persistent machines (macOS, Linux, Windows):
                          Notify-only WS (Hibernation) + HTTP/2 sync
                                               ▼
 Ephemeral / CLI boxes:                Cloudflare Worker
-  agent / user ──CLI──HTTPS──▶ (auth, /install, /bin/*, /skill) ──▶ Workers Static Assets (Go binaries)
+  agent / user ──CLI──HTTPS──▶ (auth, /install, /bin/*, /skill) ──▶ Workers Static Assets (dist/bin: Go binaries)
+  browser ──────────HTTPS──▶ (/ui: public static app, CSP) ──────▶ Workers Static Assets (dist/ui: web UI)
                                               │
                                    stub.fetch (/v1/ws) / RPC (REST)
                                               ▼
@@ -28,9 +29,10 @@ Ephemeral / CLI boxes:                Cloudflare Worker
 ```text
 ├── package.json / tsconfig.json / wrangler.toml / .dev.vars.example
 ├── version.json                 # Monotonic release version (commit this)
-├── scripts/build-release.mjs    # Cross-compiles Go binaries into dist/bin/ + generates worker/src/bundle.ts
+├── scripts/build-release.mjs    # Cross-compiles Go binaries into dist/bin/, builds the web UI into dist/ui/, generates worker/src/bundle.ts
 ├── worker/src/
 │   ├── index.ts                 # Worker: auth, routing, /mcp, /install, /install.ps1, /bin/* (ASSETS), /skill, /v1/ws, cron
+│   ├── ui.ts                    # Public /ui static serving (SPA fallback, strict CSP)
 │   ├── mcp.ts                   # Stateless Streamable HTTP MCP (JSON-RPC 2.0) server & tool dispatch
 │   ├── shell.ts                 # Read-only shell emulator behind the drive_sh MCP tool (runs inside the DO)
 │   ├── drive-do.ts              # ClankerDriveDO: SQLite schema, CRUD, FTS5, WS Hibernation notify, retention
@@ -41,6 +43,7 @@ Ephemeral / CLI boxes:                Cloudflare Worker
 ├── cli/                         # Static Go binary (CGO_ENABLED=0): coder/websocket + fsnotify + x/text + x/sys
 │   ├── cmd/clanker-drive/
 │   └── internal/{client,config,daemon,sync,watch}/
+├── web/                         # Web UI (Vite + React): shared pages + DriveApi adapter (src/index.ts), self-hosted app (src/app/)
 ├── skill/                       # Agent skill (SKILL.md, CLI.md, HYGIENE.md), served at /skill* and installed automatically
 └── tests/                       # Worker unit tests + real wrangler dev 2-daemon live sync E2E tests
 ```
@@ -61,12 +64,24 @@ clanker-drive sync
 clanker-drive daemon             # or `clanker-drive daemon install` for background service
 ```
 
+Open http://127.0.0.1:8787/ui and paste a token to browse the drive (see [Web UI](#web-ui)). For hot reload while working on the UI, run `npm run dev:ui` alongside `npm run dev` (Vite on :5173, proxying `/v1` to the Worker).
+
+## Web UI
+
+The Worker serves a small web app at **`/ui`**: browse folders, full-text search, view files (text is always rendered as text, never HTML; images load through an authenticated `fetch` + `blob:` URL), open a file's version history with a line diff against the current or previous version, restore a version, and an **Activity** view of the latest change to each file (path, token label, time).
+
+- **Login:** paste a token from `CLANKER_DRIVE_TOKENS`. It is kept in `sessionStorage` (this tab only) and sent as `Authorization: Bearer`; **Log out** clears it. A `ro` token gets a read-only view (no restore).
+- **Public, but data needs a token:** `/ui` and `/ui/*` are static files served without auth (any deep link returns `index.html`); every drive request goes to the bearer-authenticated `/v1/*` API. `/bin/*` stays behind auth.
+- **CSP:** `/ui` responses carry `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'` (no inline scripts). Because of `connect-src 'self'`, the app only talks to the Worker that serves it; the login's "Drive URL" accepts a same-origin path such as `/d/<drive-id>`.
+- **Build:** `npm run build` / `npm run build:host` also build the UI into `dist/ui/` (`npm run build:ui` builds only the UI). `dist/` is the Static Assets root (`dist/bin/` + `dist/ui/`); `run_worker_first = true` keeps every asset behind the Worker's routing.
+- **Reuse:** `web/src/index.ts` exports the pages (`BrowserPage`, `FilePage`, `ActivityPage`), `DriveUiProvider`, the `DriveApi` adapter interface and the core implementation `createHttpDriveApi`, so another host can mount the same pages over its own backend.
+
 ## Tests
 
 ```sh
 npm run build:host   # build host Go binary + regenerate worker/src/bundle.ts
-npm run build        # cross-compile all 6 targets (darwin/linux/windows × arm64/amd64)
-npm run typecheck    # tsc --noEmit
+npm run build        # cross-compile all 6 targets (darwin/linux/windows × arm64/amd64) + build the web UI
+npm run typecheck    # tsc --noEmit (Worker + web UI)
 npm test             # host build + typecheck + Go unit tests + Worker unit tests + 2-daemon wrangler dev E2E
 ```
 
@@ -230,10 +245,11 @@ Seven tools, two of them read-only:
 
 ## API
 
-All routes require `Authorization: Bearer <token>`; authenticated responses carry `X-Clanker-Drive-Version: <int>`.
+All routes except the static web UI (`GET /ui`, `/ui/*`) require `Authorization: Bearer <token>`; authenticated responses carry `X-Clanker-Drive-Version: <int>`.
 
 | Route | Scope | Notes |
 |---|---|---|
+| `GET /ui`, `/ui/*` | public | Static web UI (SPA fallback to `index.html`, strict CSP); its data calls use `/v1/*` with the user's token |
 | `POST /mcp` | ro/rw | Stateless Streamable HTTP MCP (JSON-RPC 2.0) endpoint (`ro` exposes read tools only) |
 | `GET /install`, `/install.ps1`, `/skill`, `/skill/manifest.json`, `/skill/:file`, `/bin/:target` | ro | Unix/Windows installers, skill files (`SKILL.md`, `CLI.md`, `HYGIENE.md`), static Go binaries (`X-Clanker-Drive-SHA256`) |
 | `GET /v1/ws` | ro/rw | Notify-only WebSocket Hibernation channel |

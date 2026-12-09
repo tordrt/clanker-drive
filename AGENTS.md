@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`clanker-drive` is a Cloudflare Worker + SQLite Durable Object (`worker/`) paired with a static Go CLI and live-sync daemon (`cli/`), plus an agent skill (`skill/`).
+`clanker-drive` is a Cloudflare Worker + SQLite Durable Object (`worker/`) paired with a static Go CLI and live-sync daemon (`cli/`), a web UI served at `/ui` (`web/`), plus an agent skill (`skill/`).
 
 ## Verification
 
@@ -10,15 +10,16 @@ In a fresh checkout/worktree, run `npm install` first (requires Node.js 20+ and 
 npm test
 ```
 
-`npm test` builds the host Go binary (and regenerates `worker/src/bundle.ts`), runs TypeScript typechecking, Go unit tests, Worker unit tests, and the real `wrangler dev` + 2-daemon end-to-end integration tests.
+`npm test` builds the host Go binary and the web UI (and regenerates `worker/src/bundle.ts`), runs TypeScript typechecking (Worker + `web/`), Go unit tests, Worker unit tests, and the real `wrangler dev` + 2-daemon end-to-end integration tests.
 
 For faster iteration while developing:
 - `npm run typecheck` — TypeScript check (`tsc --noEmit`)
 - `npm run test:go` — Go unit tests (`cd cli && go test -v ./...`)
 - `npm run test:unit` — Worker unit tests (`tests/unit/*.test.mjs`)
-- `npm run test:integration` — Live `wrangler dev` + 2-daemon E2E tests (`tests/integration/*.test.mjs`; requires a built host binary — run `npm run build:host` first if `dist/bin/` is missing or `cli/` / `skill/` changed)
+- `npm run test:integration` — Live `wrangler dev` + 2-daemon E2E tests (`tests/integration/*.test.mjs`; requires a built host binary — run `npm run build:host` first if `dist/bin/` or `dist/ui/` is missing or `cli/` / `skill/` / `web/` changed)
+- `npm run dev:ui` — Vite hot reload for `web/` against a running `npm run dev` Worker
 
-Add or update tests when changing behavior in `worker/` or `cli/`.
+Add or update tests when changing behavior in `worker/`, `cli/`, or `web/src/api/`.
 
 ## Build & Repo Notes
 
