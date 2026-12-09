@@ -254,6 +254,7 @@ All routes except the static web UI (`GET /ui`, `/ui/*`) require `Authorization:
 | `GET /install`, `/install.ps1`, `/skill`, `/skill/manifest.json`, `/skill/:file`, `/bin/:target` | ro | Unix/Windows installers, skill files (`SKILL.md`, `CLI.md`, `HYGIENE.md`), static Go binaries (`X-Clanker-Drive-SHA256`) |
 | `GET /v1/ws` | ro/rw | Notify-only WebSocket Hibernation channel |
 | `GET /v1/changes?since=&limit=&max_bytes=` | ro | Byte-paginated incremental change feed (includes tombstones) |
+| `GET /v1/activity?before=&limit=` | ro | Each path's latest change, newest first (metadata only); `next` pages back via `before` |
 | `GET /v1/files?prefix=` | ro | List live files |
 | `GET /v1/file?path=[&raw=1]` | ro | Read file metadata/content (`raw=1` streams raw bytes) |
 | `GET /v1/blob/:hash` | ro | Zero-copy stream of content-addressed R2 blob |

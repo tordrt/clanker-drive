@@ -427,6 +427,18 @@ test("full Worker + SQLite DO + Go CLI + 2-daemon live sync E2E", async (t) => {
   assert.equal(page1.changes.length, 1);
   assert.equal(page1.has_more, true);
 
+  // /v1/activity: each path's latest change, newest first, paged with `before`, metadata only.
+  const actHeaders = { headers: { Authorization: `Bearer ${RO_TOKEN}` } };
+  const act1 = await (await fetch(`${baseUrl}/v1/activity?limit=2`, actHeaders)).json();
+  assert.equal(act1.entries.length, 2);
+  assert.ok(act1.entries[0].seq > act1.entries[1].seq);
+  assert.equal(act1.entries[0].path, "notes/café.md", "most recent write comes first");
+  assert.equal(act1.entries[0].content, undefined, "activity carries no file content");
+  assert.equal(act1.next, act1.entries[1].seq);
+  const act2 = await (await fetch(`${baseUrl}/v1/activity?limit=2&before=${act1.next}`, actHeaders)).json();
+  assert.ok(act2.entries.every((e) => e.seq < act1.next));
+  assert.equal((await fetch(`${baseUrl}/v1/activity?before=-1`, actHeaders)).status, 400);
+
   // -------------------------------------------------------------------------
   // 3. Two live Go `kb daemon` processes E2E sync test
   // -------------------------------------------------------------------------

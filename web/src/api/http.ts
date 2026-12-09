@@ -3,7 +3,6 @@
 
 import {
   ApiError,
-  type ActivityEntry,
   type ActivityResult,
   type DriveApi,
   type FileList,
@@ -36,15 +35,6 @@ export interface HttpDriveApi extends DriveApi {
   canWrite(): Promise<boolean>;
 }
 
-interface ChangesResponse {
-  changes: FileRecord[];
-  latest_seq: number;
-  has_more: boolean;
-}
-
-const CHANGES_PAGE = 500;
-const ACTIVITY_MAX_ROUNDS = 12;
-
 export function createHttpDriveApi(opts: HttpDriveApiOptions): HttpDriveApi {
   const doFetch = opts.fetch ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
   const base = (opts.baseUrl ?? "").replace(/\/+$/, "") + (opts.driveId ? `/d/${encodeURIComponent(opts.driveId)}` : "");
@@ -72,21 +62,6 @@ export function createHttpDriveApi(opts: HttpDriveApiOptions): HttpDriveApi {
 
   async function json<T>(u: string, init?: RequestInit): Promise<T> {
     return (await (await request(u, init)).json()) as T;
-  }
-
-  /** Changes with since < seq < until, oldest first. */
-  async function changesBetween(since: number, until: number): Promise<FileRecord[]> {
-    const out: FileRecord[] = [];
-    let cursor = since;
-    for (;;) {
-      const page = await json<ChangesResponse>(url("/v1/changes", { since: cursor, limit: CHANGES_PAGE }));
-      for (const c of page.changes) {
-        if (c.seq >= until) return out;
-        out.push(c);
-      }
-      if (!page.has_more || page.changes.length === 0) return out;
-      cursor = page.changes[page.changes.length - 1].seq;
-    }
   }
 
   const api: HttpDriveApi = {
@@ -128,34 +103,8 @@ export function createHttpDriveApi(opts: HttpDriveApiOptions): HttpDriveApi {
       return rec;
     },
 
-    /**
-     * /v1/changes is a forward cursor over each path's latest change. Walk backwards from `before`
-     * in widening seq windows until `limit` entries are found or the start of the drive is reached.
-     */
-    async activity({ before, limit = 50 } = {}) {
-      let until = before ?? (await api.health()).latest_seq + 1;
-      const found: ActivityEntry[] = [];
-      let span = Math.max(limit * 4, 64);
-      for (let round = 0; round < ACTIVITY_MAX_ROUNDS && until > 1 && found.length <= limit; round++) {
-        const since = Math.max(0, until - 1 - span);
-        const chunk = await changesBetween(since, until);
-        for (let i = chunk.length - 1; i >= 0; i--) {
-          const c = chunk[i];
-          found.push({
-            seq: c.seq,
-            path: c.path,
-            deleted: Boolean(c.deleted),
-            size: c.size,
-            updated_at: c.updated_at,
-            updated_by: c.updated_by,
-          });
-        }
-        until = since + 1;
-        span *= 2;
-      }
-      const entries = found.slice(0, limit);
-      const more = found.length > limit || until > 1;
-      return { entries, next: more && entries.length > 0 ? entries[entries.length - 1].seq : null };
+    activity({ before, limit = 50 } = {}) {
+      return json<ActivityResult>(url("/v1/activity", { before, limit }));
     },
   };
   return api;

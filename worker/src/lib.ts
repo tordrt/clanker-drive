@@ -53,6 +53,7 @@ export type {
   ChangeNotify,
   DoResult,
   FileMeta,
+  ActivityEntry,
   FileRecord,
   SearchHit,
   UploadSession,
@@ -1589,6 +1590,17 @@ export function createDriveHandler<E extends Env = Env>(
             maxBytes: maxBytes.value,
             pathPrefixes: principal.pathPrefixes,
           }),
+        );
+      }
+
+      if (method === "GET" && pathname === "/v1/activity") {
+        const before = parseNonNegSafeInt(url.searchParams.get("before"));
+        const limit = parseNonNegSafeInt(url.searchParams.get("limit"));
+        if (!before.ok || !limit.ok) {
+          return eResp(400, "invalid_param", "before and limit must be non-negative integers");
+        }
+        return doResp(
+          await stub.recentChanges({ before: before.value, limit: limit.value, pathPrefixes: principal.pathPrefixes }),
         );
       }
 

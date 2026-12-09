@@ -125,45 +125,17 @@ test("canWrite follows the token scope from /v1/health (cached, retried after fa
   assert.equal(await createHttpDriveApi({ token: "t", fetch: f.fn }).canWrite(), true);
 });
 
-test("activity walks /v1/changes backwards: newest first, paged with `before`", async () => {
-  // 30 paths, each with a sparse latest seq (3, 6, ... 90), like the files table behind /v1/changes.
-  const all = Array.from({ length: 30 }, (_, i) => rec(`f${i}.md`, (i + 1) * 3, i === 4 ? { deleted: true } : {}));
-  const f = fakeFetch({
-    "/v1/health": () => ({ scope: "rw", latest_seq: 90, live_files: 30, total_bytes: 0 }),
-    "/v1/changes": (c) => {
-      const since = Number(c.url.searchParams.get("since"));
-      const limit = Math.min(Number(c.url.searchParams.get("limit") ?? 100), 4); // tiny pages exercise the cursor
-      const rows = all.filter((r) => r.seq > since);
-      return { changes: rows.slice(0, limit), latest_seq: 90, has_more: rows.length > limit };
-    },
-  });
-  const api = createHttpDriveApi({ token: "t", fetch: f.fn });
-
-  const first = await api.activity({ limit: 10 });
-  assert.deepEqual(first.entries.map((e) => e.seq), [90, 87, 84, 81, 78, 75, 72, 69, 66, 63]);
-  assert.deepEqual(Object.keys(first.entries[0]).sort(), ["deleted", "path", "seq", "size", "updated_at", "updated_by"]);
-  assert.equal(first.entries[0].updated_by, "agent-90");
-  assert.equal(first.next, 63);
-
-  const seen = [...first.entries];
-  let next = first.next;
-  while (next !== null) {
-    const page = await api.activity({ before: next, limit: 10 });
-    assert.ok(page.entries.every((e) => e.seq < next));
-    seen.push(...page.entries);
-    next = page.next;
-  }
-  assert.deepEqual(seen.map((e) => e.seq), all.map((r) => r.seq).reverse(), "every change exactly once, newest first");
-  assert.equal(seen.find((e) => e.path === "f4.md").deleted, true);
-});
-
-test("activity on an empty drive", async () => {
-  const f = fakeFetch({
-    "/v1/health": () => ({ scope: "ro", latest_seq: 0, live_files: 0, total_bytes: 0 }),
-    "/v1/changes": () => ({ changes: [], latest_seq: 0, has_more: false }),
-  });
-  const out = await createHttpDriveApi({ token: "t", fetch: f.fn }).activity();
-  assert.deepEqual(out, { entries: [], next: null });
+test("activity reads /v1/activity, passing before and limit", async () => {
+  const entries = [{ seq: 9, path: "a.md", deleted: false, size: 1, updated_at: "2026-01-01T00:00:00Z", updated_by: "laptop" }];
+  const f = fakeFetch({ "/d/work/v1/activity": () => ({ entries, next: 9 }) });
+  const api = createHttpDriveApi({ token: "t", driveId: "work", fetch: f.fn });
+  assert.deepEqual(await api.activity({ before: 20, limit: 10 }), { entries, next: 9 });
+  const u = f.calls[0].url;
+  assert.equal(u.pathname, "/d/work/v1/activity");
+  assert.equal(u.searchParams.get("before"), "20");
+  assert.equal(u.searchParams.get("limit"), "10");
+  await api.activity();
+  assert.equal(f.calls[1].url.searchParams.has("before"), false);
 });
 
 test("login drive URL must stay on the page's origin (CSP connect-src 'self')", () => {

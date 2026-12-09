@@ -61,6 +61,16 @@ export interface FileMeta {
   updated_by: string;
 }
 
+/** One row of the activity feed: a path's latest change. */
+export interface ActivityEntry {
+  seq: number;
+  path: string;
+  deleted: boolean;
+  size: number;
+  updated_at: string;
+  updated_by: string;
+}
+
 export interface FileRecord extends FileMeta {
   content: string;
 }
@@ -1022,6 +1032,45 @@ export class ClankerDriveDO extends DurableObject<Env> {
         latest_seq: this.currentSeq(),
         has_more: hasMore,
       };
+    });
+  }
+
+  /**
+   * Each path's latest change, newest first, for an activity feed. Pages with `before` (exclusive seq).
+   * Metadata only: no file content.
+   */
+  async recentChanges(opts: {
+    before?: number;
+    limit?: number;
+    pathPrefixes?: string[];
+  }): Promise<DoResult<{ entries: ActivityEntry[]; next: number | null }>> {
+    return this.runResult(() => {
+      const before = opts.before !== undefined && opts.before > 0 ? Math.floor(opts.before) : Number.MAX_SAFE_INTEGER;
+      const limit = Math.min(200, Math.max(1, Math.floor(opts.limit ?? 50)));
+      const pathPrefixes = canonicalizePathPrefixes(opts.pathPrefixes);
+      if (pathPrefixes !== undefined && pathPrefixes.length === 0) return { entries: [], next: null };
+      const rangeFilter = pathPrefixes ? this.buildPrefixRangeSql("path_lower", pathPrefixes) : null;
+      const rows = this.sql
+        .exec(
+          `SELECT path, seq, deleted, size, updated_at, updated_by
+           FROM files
+           WHERE seq < ?${rangeFilter ? ` AND ${rangeFilter.clause}` : ""}
+           ORDER BY seq DESC
+           LIMIT ?`,
+          before,
+          ...(rangeFilter ? rangeFilter.params : []),
+          limit + 1,
+        )
+        .toArray() as unknown as Array<{ path: string; seq: number; deleted: number; size: number; updated_at: string; updated_by: string }>;
+      const entries: ActivityEntry[] = rows.slice(0, limit).map((r) => ({
+        seq: r.seq,
+        path: r.path,
+        deleted: Boolean(r.deleted),
+        size: r.size,
+        updated_at: r.updated_at,
+        updated_by: r.updated_by,
+      }));
+      return { entries, next: rows.length > limit ? entries[entries.length - 1].seq : null };
     });
   }
 
