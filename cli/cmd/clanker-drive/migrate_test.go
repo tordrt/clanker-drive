@@ -336,3 +336,12 @@ func TestMergeOptionText(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestBillingMigrateURL(t *testing.T) {
+	if got, want := billingMigrateURL(3_221_225_472), "https://app.clankerdrive.com/billing?need_bytes=3221225472&reason=migrate"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if got, want := billingMigrateURL(0), "https://app.clankerdrive.com/billing?reason=migrate"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}

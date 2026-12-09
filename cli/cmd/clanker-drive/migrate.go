@@ -31,7 +31,7 @@ import (
 
 const (
 	movedNoteName     = "CLANKER-DRIVE-MOVED.md"
-	billingMigrateURL = "https://app.clankerdrive.com/billing?plan=pro&reason=migrate"
+	billingBaseURL    = "https://app.clankerdrive.com/billing"
 	cloudTokensURL    = "https://app.clankerdrive.com/tokens"
 	legacyStateSubdir = "legacy"
 	legacyInfoFile    = "legacy.json"
@@ -157,6 +157,17 @@ func computePreflight(r kbsync.CompareResult, maxFileBytes, availableBytes int64
 		pf.Fits = pf.UploadBytes <= availableBytes
 	}
 	return pf
+}
+
+// billingMigrateURL links to the cloud's plan page with the bytes the switch needs, so it can
+// suggest the cheapest plan with room for them on top of current usage.
+func billingMigrateURL(needBytes int64) string {
+	q := url.Values{}
+	q.Set("reason", "migrate")
+	if needBytes > 0 {
+		q.Set("need_bytes", strconv.FormatInt(needBytes, 10))
+	}
+	return billingBaseURL + "?" + q.Encode()
 }
 
 // homeLayoutApplies reports whether this login should mount the personal drive at the home
@@ -894,9 +905,10 @@ func runHomeLogin(ctx context.Context, p homeLoginParams) {
 	}
 
 	if choice == choiceMerge && !pf.Fits {
+		billingURL := billingMigrateURL(pf.UploadBytes)
 		abort(1, fmt.Sprintf("%s needs %s but only %s is free on your plan; nothing was changed.\nUpgrade or free space: %s",
-			tildePath(home), humanBytes(pf.UploadBytes), humanBytes(pf.AvailableBytes), billingMigrateURL),
-			map[string]any{"error": "quota_exceeded", "upload_bytes": pf.UploadBytes, "available_bytes": pf.AvailableBytes, "billing_url": billingMigrateURL})
+			tildePath(home), humanBytes(pf.UploadBytes), humanBytes(pf.AvailableBytes), billingURL),
+			map[string]any{"error": "quota_exceeded", "upload_bytes": pf.UploadBytes, "available_bytes": pf.AvailableBytes, "billing_url": billingURL})
 	}
 
 	switch cs {

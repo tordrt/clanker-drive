@@ -114,6 +114,10 @@ function startWrangler({ tmpRoot, name, token }) {
         const { body } = await this.api("/v1/files");
         return (body?.files ?? []).map((f) => f.path).sort();
       },
+      async versions(p) {
+        const { body } = await this.api(`/v1/history?path=${encodeURIComponent(p)}`);
+        return body?.versions ?? [];
+      },
       async readText(p) {
         const { status, body } = await this.api(`/v1/file?path=${encodeURIComponent(p)}`);
         return status === 200 ? body.content : null;
@@ -412,7 +416,8 @@ test("self-hosted -> cloud login switch on two devices: no data loss, no duplica
       assert.equal(r.code, 1, `expected exit 1\n${r.stdout}\n${r.stderr}`);
       const out = r.json();
       assert.equal(out.error, "quota_exceeded");
-      assert.match(out.billing_url, /billing\?plan=pro&reason=migrate/);
+      assert.equal(out.billing_url, `https://app.clankerdrive.com/billing?need_bytes=${out.upload_bytes}&reason=migrate`);
+      assert.ok(out.upload_bytes > 0);
       assert.equal(a.config().url, oldSrv.url, "config must be untouched");
       assert.ok(fs.existsSync(path.join(a.stateDir, "manifest.json")), "legacy manifest must stay");
     } finally {
@@ -518,6 +523,12 @@ test("self-hosted -> cloud login switch on two devices: no data loss, no duplica
     assert.equal(await cloudDrive.readText(conflicts[0]), "shared v1\nedited on host-b while offline\n");
     assert.equal(await cloudDrive.readText("b-only/extra.md"), "only on host-b\n");
     assert.deepEqual(fs.readFileSync(b.file("img/logo.bin")), Buffer.from([0, 1, 2, 3, 255, 254, 253]));
+
+    // No duplicate uploads: host-b adopted the files host-a had already uploaded instead of writing them again.
+    for (const p of ["docs/readme.md", "img/logo.bin", "notes/shared.md"]) {
+      const versions = await cloudDrive.versions(p);
+      assert.equal(versions.length, 1, `${p} should have one cloud version, got ${JSON.stringify(versions)}`);
+    }
   });
 
   await t.test("rollback restores the self-hosted config and manifest", async () => {
