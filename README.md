@@ -74,6 +74,7 @@ The Worker serves a small web app at **`/ui`**: browse folders, full-text search
 - **Public, but data needs a token:** `/ui` and `/ui/*` are static files served without auth (any deep link returns `index.html`); every drive request goes to the bearer-authenticated `/v1/*` API. `/bin/*` stays behind auth.
 - **CSP:** `/ui` responses carry `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'` (no inline scripts). Because of `connect-src 'self'`, the app only talks to the Worker that serves it; the login's "Drive URL" accepts a same-origin path such as `/d/<drive-id>`.
 - **Build:** `npm run build` / `npm run build:host` also build the UI into `dist/ui/` (`npm run build:ui` builds only the UI). `dist/` is the Static Assets root (`dist/bin/` + `dist/ui/`); `run_worker_first = true` keeps every asset behind the Worker's routing.
+- **Embedding `createDriveHandler`:** the UI is served only when your hooks set `serveUi: true` (`createSelfHostedHooks()` does). With `handleDistribution`, binaries are read from your assets binding at `/bin/<file>`, falling back to `/<file>` for assets laid out the old way.
 - **Reuse:** `web/src/index.ts` exports the pages (`BrowserPage`, `FilePage`, `ActivityPage`), `DriveUiProvider`, the `DriveApi` adapter interface and the core implementation `createHttpDriveApi`, so another host can mount the same pages over its own backend.
 
 ## Tests

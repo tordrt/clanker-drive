@@ -18,26 +18,32 @@ const TOKEN = "ui-test-rw-token-0123456789";
 const INDEX_HTML = '<!doctype html><script type="module" src="/ui/assets/index-abc123.js"></script>';
 
 /** Fake Static Assets binding over a dist/-shaped file map; records every path it is asked for. */
-function fakeAssets(files) {
+function fakeAssets(files, { spa = false } = {}) {
   const requested = [];
   return {
     requested,
     async fetch(req) {
       const { pathname } = new URL(req.url);
       requested.push(pathname);
-      if (!Object.prototype.hasOwnProperty.call(files, pathname)) return new Response("nope", { status: 404 });
+      if (!Object.prototype.hasOwnProperty.call(files, pathname)) {
+        return spa
+          ? new Response("<!doctype html>", { status: 200, headers: { "Content-Type": "text/html" } })
+          : new Response("nope", { status: 404 });
+      }
       const ct = pathname.endsWith(".html") ? "text/html" : pathname.endsWith(".js") ? "text/javascript" : "application/octet-stream";
       return new Response(files[pathname], { status: 200, headers: { "Content-Type": ct, ETag: '"e1"' } });
     },
   };
 }
 
-function setup(hooks = createSelfHostedHooks()) {
-  const assets = fakeAssets({
-    "/ui/index.html": INDEX_HTML,
-    "/ui/assets/index-abc123.js": "console.log('ui')",
-    "/bin/clanker-drive-linux-amd64": "BINARY",
-  });
+const DIST_FILES = {
+  "/ui/index.html": INDEX_HTML,
+  "/ui/assets/index-abc123.js": "console.log('ui')",
+  "/bin/clanker-drive-linux-amd64": "BINARY",
+};
+
+function setup(hooks = createSelfHostedHooks(), files = DIST_FILES, assetOpts = {}) {
+  const assets = fakeAssets(files, assetOpts);
   const env = {
     ASSETS: assets,
     CLANKER_DRIVE_TOKENS: JSON.stringify({ [TOKEN]: { label: "laptop", scope: "rw" } }),
@@ -137,6 +143,26 @@ test("/bin still requires bearer auth and is served from dist/bin", async () => 
   assert.equal(ok.headers.get("Content-Type"), "application/octet-stream");
 });
 
+test("/bin falls back to binaries at the assets root (the layout before dist/bin + dist/ui)", async () => {
+  const { get, assets } = setup(createSelfHostedHooks(), { "/clanker-drive-linux-amd64": "OLD-LAYOUT" });
+  const ok = await get("/bin/linux-amd64", { headers: { Authorization: `Bearer ${TOKEN}` } });
+  assert.equal(ok.status, 200);
+  assert.equal(await ok.text(), "OLD-LAYOUT");
+  assert.deepEqual(assets.requested, ["/bin/clanker-drive-linux-amd64", "/clanker-drive-linux-amd64"]);
+  const missing = await get("/bin/darwin-arm64", { headers: { Authorization: `Bearer ${TOKEN}` } });
+  assert.equal(missing.status, 404);
+});
+
+test("/bin never serves an SPA not-found page as a binary", async () => {
+  // Like not_found_handling = "single-page-application": unknown paths answer 200 with index.html.
+  const { get } = setup(createSelfHostedHooks(), { "/clanker-drive-linux-amd64": "OLD-LAYOUT" }, { spa: true });
+  const auth = { headers: { Authorization: `Bearer ${TOKEN}` } };
+  const ok = await get("/bin/linux-amd64", auth);
+  assert.equal(ok.status, 200);
+  assert.equal(await ok.text(), "OLD-LAYOUT");
+  assert.equal((await get("/bin/darwin-arm64", auth)).status, 404);
+});
+
 test("the rest of the API stays behind auth, and /d/:id/ui is not the UI", async () => {
   const { get } = setup();
   for (const p of ["/v1/files", "/v1/health", "/install", "/d/main/ui/", "/uix", "/"]) {
@@ -145,9 +171,11 @@ test("the rest of the API stays behind auth, and /d/:id/ui is not the UI", async
   }
 });
 
-test("hosts that don't handle distribution (or opt out) don't serve /ui", async () => {
+test("/ui is opt-in: only hosts that set serveUi serve it", async () => {
   const base = createSelfHostedHooks();
-  for (const hooks of [{ ...base, handleDistribution: false }, { ...base, serveUi: false }]) {
+  assert.equal(base.serveUi, true);
+  const { serveUi: _omit, ...withoutUi } = base;
+  for (const hooks of [withoutUi, { ...base, serveUi: false }, { ...withoutUi, handleDistribution: true }]) {
     const { get } = setup(hooks);
     const res = await get("/ui/");
     assert.equal(res.status, 401);

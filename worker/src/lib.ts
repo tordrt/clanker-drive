@@ -120,8 +120,9 @@ export interface DriveHooks<E extends Env = Env> {
     dctx: DriveRequestContext<E>,
     event: { kind: string; path: string; seq?: number; liveBytes?: number },
   ): Promise<void>;
+  /** Serve /install, /skill and /bin/:target. Binaries are read from ASSETS at /bin/<file> (dist/bin/). */
   handleDistribution?: boolean;
-  /** Serve the public web UI at /ui (static; data still needs a token). Defaults to handleDistribution. */
+  /** Serve the public web UI at /ui from ASSETS at /ui/ (static; data still needs a token). Off unless set. */
   serveUi?: boolean;
   allowBackupEndpoint?: boolean;
   /** WebSocket revocation mode: "env" re-checks env.CLANKER_DRIVE_TOKENS; "custom" relies on push revokeToken + bounded TTL. */
@@ -1268,6 +1269,7 @@ export function createSelfHostedHooks(opts?: {
       };
     },
     handleDistribution: true,
+    serveUi: true,
     allowBackupEndpoint: true,
     wsAuthMode: "env",
     getDriveVersion: opts?.driveVersion !== undefined ? async () => opts.driveVersion! : undefined,
@@ -1306,7 +1308,7 @@ export function createDriveHandler<E extends Env = Env>(
       }
 
       // Public web UI: static assets only, served before auth. Never under /d/:driveId.
-      if (!driveMatch && isUiPath(pathname) && (hooks.serveUi ?? hooks.handleDistribution !== false)) {
+      if (!driveMatch && isUiPath(pathname) && hooks.serveUi === true) {
         return serveUi(request, env.ASSETS, pathname);
       }
 
@@ -1457,9 +1459,14 @@ export function createDriveHandler<E extends Env = Env>(
           }
           const ext = target.startsWith("windows-") ? ".exe" : "";
           const filename = `clanker-drive-${target}${ext}`;
-          const assetUrl = new URL(`/bin/${filename}`, request.url);
-          const assetResp = await env.ASSETS.fetch(new Request(assetUrl.toString(), { method: "GET" }));
-          if (!assetResp.ok) {
+          // dist/ (bin/ + ui/) is the assets root; hosts still on the old layout keep binaries at the root.
+          // An HTML answer is an SPA not-found fallback, never a binary, so it counts as missing.
+          const isBinary = (r: Response) => r.ok && !(r.headers.get("Content-Type") ?? "").startsWith("text/html");
+          let assetResp = await env.ASSETS.fetch(new Request(new URL(`/bin/${filename}`, request.url), { method: "GET" }));
+          if (!isBinary(assetResp)) {
+            assetResp = await env.ASSETS.fetch(new Request(new URL(`/${filename}`, request.url), { method: "GET" }));
+          }
+          if (!isBinary(assetResp)) {
             return eResp(404, "binary_not_found", `binary for target '${target}' not found in assets`);
           }
           const headers = hdrs({
